@@ -8,7 +8,8 @@ private func browserState(
     searching: Bool = false,
     single: Bool = false,
     selected: String? = "file",
-    render: SelectedRenderState<String> = .idle
+    render: SelectedRenderState<String> = .idle,
+    hasTransitionPlaceholder: Bool = false
 ) -> BrowserContentState<String> {
     BrowserContentProjection.resolve(
         datasetState: dataset,
@@ -17,7 +18,8 @@ private func browserState(
         searchIsActive: searching,
         isSingleMode: single,
         selectedFileID: selected,
-        renderState: render
+        renderState: render,
+        hasTransitionPlaceholder: hasTransitionPlaceholder
     )
 }
 
@@ -114,5 +116,58 @@ func singleModeRequiresASelectionAndMatchingRenderIdentity() {
                 message: "Stale failure"
             )
         ) == .renderLoading(fileID: "file")
+    )
+}
+
+@Test
+func transitionPlaceholderRetainsRenderReadyWhileLoading() {
+    #expect(
+        browserState(
+            single: true,
+            render: .loading(fileID: "file"),
+            hasTransitionPlaceholder: false
+        ) == .renderLoading(fileID: "file")
+    )
+    #expect(
+        browserState(
+            single: true,
+            render: .loading(fileID: "file"),
+            hasTransitionPlaceholder: true
+        ) == .renderReady(fileID: "file")
+    )
+    #expect(
+        browserState(
+            single: true,
+            render: .idle,
+            hasTransitionPlaceholder: true
+        ) == .renderReady(fileID: "file")
+    )
+    #expect(
+        browserState(
+            single: true,
+            render: .ready(fileID: "old-file"),
+            hasTransitionPlaceholder: true
+        ) == .renderReady(fileID: "file")
+    )
+    #expect(
+        browserState(
+            single: true,
+            render: .failed(
+                fileID: "file",
+                message: "Corrupt payload"
+            ),
+            hasTransitionPlaceholder: true
+        ) == .renderFailed(
+            fileID: "file",
+            message: "Corrupt payload"
+        )
+    )
+    #expect(
+        browserState(
+            single: true,
+            selected: nil,
+            render: .loading(fileID: "file"),
+            hasTransitionPlaceholder: true
+        ) == .noSelection
     )
 }
