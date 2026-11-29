@@ -168,8 +168,9 @@ struct InspectorView: View {
                         }
                         .disabled(model.selectedStats == nil)
 
+                        let scaleUnit = model.selectedChannelInfo?.unit ?? ""
                         HStack(spacing: 8) {
-                            ScaleField(title: "Min", value: Binding(
+                            ScaleField(title: "Min", unit: scaleUnit, value: Binding(
                                 get: { model.scaleMin },
                                 set: {
                                     model.scaleMin = $0
@@ -177,7 +178,7 @@ struct InspectorView: View {
                                 }
                             ))
 
-                            ScaleField(title: "Max", value: Binding(
+                            ScaleField(title: "Max", unit: scaleUnit, value: Binding(
                                 get: { model.scaleMax },
                                 set: {
                                     model.scaleMax = $0
@@ -837,14 +838,14 @@ struct StatsGrid: View {
     var body: some View {
         VStack(spacing: 4) {
             HStack {
-                StatLabel("min", compact(stats.min))
+                StatLabel("min", AppTheme.formattedSI(stats.min, unit: ""))
                 Spacer()
-                StatLabel("max", compact(stats.max))
+                StatLabel("max", AppTheme.formattedSI(stats.max, unit: ""))
             }
             HStack {
-                StatLabel("mean", compact(stats.mean))
+                StatLabel("mean", AppTheme.formattedSI(stats.mean, unit: ""))
                 Spacer()
-                StatLabel("std", compact(stats.std))
+                StatLabel("std", AppTheme.formattedSI(stats.std, unit: ""))
             }
         }
         .padding(.top, 2)
@@ -853,29 +854,46 @@ struct StatsGrid: View {
 
 struct ScaleField: View {
     let title: String
+    let unit: String
     @Binding var value: Double?
     @State private var draftText = ""
     @FocusState private var isFocused: Bool
+
+    init(title: String, unit: String = "", value: Binding<Double?>) {
+        self.title = title
+        self.unit = unit.trimmingCharacters(in: .whitespacesAndNewlines)
+        self._value = value
+    }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 4) {
             Text(title)
                 .font(.caption)
                 .foregroundStyle(.secondary)
-            TextField("", text: $draftText)
-                .focused($isFocused)
-                .textFieldStyle(.roundedBorder)
-                .font(.system(.caption, design: .monospaced))
-                .onSubmit {
-                    commitDraft()
+            HStack(spacing: 4) {
+                TextField("", text: $draftText)
+                    .focused($isFocused)
+                    .textFieldStyle(.roundedBorder)
+                    .font(.system(.caption, design: .monospaced))
+                    .accessibilityLabel(unit.isEmpty ? title : "\(title), \(unit)")
+                    .onSubmit {
+                        commitDraft()
+                    }
+                if !unit.isEmpty {
+                    Text(unit)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .fixedSize()
+                        .accessibilityHidden(true)
                 }
+            }
         }
         .onAppear {
-            draftText = value.map(compact) ?? ""
+            draftText = value.map(formattedValue) ?? ""
         }
         .onChange(of: value) { _, newValue in
             guard !isFocused else { return }
-            draftText = newValue.map(compact) ?? ""
+            draftText = newValue.map(formattedValue) ?? ""
         }
         .onChange(of: isFocused) { _, focused in
             if !focused {
@@ -884,13 +902,17 @@ struct ScaleField: View {
         }
     }
 
+    private func formattedValue(_ value: Double) -> String {
+        AppTheme.formattedSI(value, unit: "")
+    }
+
     private func commitDraft() {
         let trimmed = draftText.trimmingCharacters(in: .whitespacesAndNewlines)
         if let parsed = parseEngineeringDouble(trimmed) {
             value = parsed
-            draftText = compact(parsed)
+            draftText = formattedValue(parsed)
         } else {
-            draftText = value.map(compact) ?? ""
+            draftText = value.map(formattedValue) ?? ""
         }
     }
 }

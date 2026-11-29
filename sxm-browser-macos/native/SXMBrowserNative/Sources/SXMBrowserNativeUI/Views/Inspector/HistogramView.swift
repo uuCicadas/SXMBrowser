@@ -94,8 +94,24 @@ struct HistogramView: View {
         context.fill(outline, with: .color(AppTheme.histogramBarFill(for: colorScheme).opacity(0.36)))
         context.stroke(outline, with: .color(AppTheme.histogramBarStroke(for: colorScheme)), lineWidth: 1.35)
 
-        drawScaleHandle(context: &context, plot: plot, value: upper, min: fullMin, max: fullMax, label: compact(upper), isUpper: true)
-        drawScaleHandle(context: &context, plot: plot, value: lower, min: fullMin, max: fullMax, label: compact(lower), isUpper: false)
+        drawScaleHandle(
+            context: &context,
+            plot: plot,
+            value: upper,
+            min: fullMin,
+            max: fullMax,
+            label: AppTheme.formattedSI(upper, unit: ""),
+            isUpper: true
+        )
+        drawScaleHandle(
+            context: &context,
+            plot: plot,
+            value: lower,
+            min: fullMin,
+            max: fullMax,
+            label: AppTheme.formattedSI(lower, unit: ""),
+            isUpper: false
+        )
 
         if yTicks.count >= 2 {
             var lastDrawnY: CGFloat?
@@ -113,12 +129,12 @@ struct HistogramView: View {
             }
         } else {
             context.draw(
-                Text(compact(fullMax)).font(.caption2.monospacedDigit()).foregroundColor(axisTextColor),
+                Text(AppTheme.formattedSI(fullMax, unit: "")).font(.caption2.monospacedDigit()).foregroundColor(axisTextColor),
                 at: CGPoint(x: plot.minX - 24, y: plot.minY + 1),
                 anchor: .trailing
             )
             context.draw(
-                Text(compact(fullMin)).font(.caption2.monospacedDigit()).foregroundColor(axisTextColor),
+                Text(AppTheme.formattedSI(fullMin, unit: "")).font(.caption2.monospacedDigit()).foregroundColor(axisTextColor),
                 at: CGPoint(x: plot.minX - 24, y: plot.maxY - 1),
                 anchor: .trailing
             )

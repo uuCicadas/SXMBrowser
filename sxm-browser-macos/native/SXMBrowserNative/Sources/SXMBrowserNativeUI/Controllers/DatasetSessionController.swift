@@ -84,6 +84,7 @@ public final class DatasetSessionController {
     public var status = "Choose a folder with .sxm files."
     public var metadataWarnings = MetadataWarningPresentationState()
     public var noticePresentation = NoticePresentationState()
+    public var corruptMetadataBackupURL: URL?
     public var activeDatasetSession: ActiveDatasetSession? {
         didSet {
             sessionRevision &+= 1

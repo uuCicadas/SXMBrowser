@@ -434,6 +434,51 @@ public actor DatasetMetadataStore {
     }
 
     @discardableResult
+    public func backupAndPersistSalvagedDocument(
+        _ outcome: DatasetMetadataLoadOutcome,
+        now: Date = Date()
+    ) async throws -> URL {
+        cachedDocument = nil
+        let originalData = try readExistingData()
+        let directoryURL = fileURL.deletingLastPathComponent()
+        do {
+            try fileAccess.createDirectory(at: directoryURL)
+        } catch {
+            throw DatasetMetadataStoreError.directoryCreationFailed(
+                directoryURL: directoryURL,
+                message: errorMessage(error)
+            )
+        }
+
+        let backupURL = nextBackupFileURL(in: directoryURL, now: now)
+        do {
+            try fileAccess.writeDataAtomically(originalData, to: backupURL)
+        } catch {
+            throw DatasetMetadataStoreError.writeFailed(
+                fileURL: backupURL,
+                message: errorMessage(error),
+                rollbackFailure: nil
+            )
+        }
+
+        let expectedData = try encode(outcome.document)
+        let rollbackSnapshot = DiskSnapshot(
+            originalData: originalData,
+            document: outcome.document
+        )
+        try writeAndVerify(expectedData, rollbackSnapshot: rollbackSnapshot)
+
+        if let stamp = try? fileAccess.fileStamp(at: fileURL) {
+            cachedDocument = CachedDocument(
+                stamp: stamp,
+                document: outcome.document
+            )
+        }
+        publishedDocument = outcome.document
+        return backupURL
+    }
+
+    @discardableResult
     public func transaction(
         _ mutation: @Sendable (
             inout DatasetMetadataDocumentV1

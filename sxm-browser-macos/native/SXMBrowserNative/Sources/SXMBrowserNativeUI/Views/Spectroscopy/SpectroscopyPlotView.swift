@@ -472,13 +472,30 @@ struct SpectroscopyPlotView: View {
         plot: CGRect,
         ranges: (xMin: Double, xMax: Double, yMin: Double, yMax: Double)
     ) -> Path {
+        Self.curvePath(
+            series: series,
+            plot: plot,
+            ranges: ranges,
+            liveResizing: liveResizing
+        )
+    }
+
+    internal static func curvePath(
+        series: (x: [Double], y: [Double]),
+        plot: CGRect,
+        ranges: (xMin: Double, xMax: Double, yMin: Double, yMax: Double),
+        liveResizing: Bool = false
+    ) -> Path {
         let count = min(series.x.count, series.y.count)
         let xSpan = max(1e-30, ranges.xMax - ranges.xMin)
         let ySpan = max(1e-30, ranges.yMax - ranges.yMin)
         var path = Path()
         var didMove = false
         func addPoint(_ xValue: Double, _ yValue: Double) {
-            guard xValue.isFinite, yValue.isFinite else { return }
+            guard xValue.isFinite, yValue.isFinite else {
+                didMove = false
+                return
+            }
             let x = plot.minX
                 + CGFloat((xValue - ranges.xMin) / xSpan) * plot.width
             let y = plot.maxY
@@ -531,6 +548,8 @@ struct SpectroscopyPlotView: View {
                     addPoint(highestX, highest)
                     addPoint(lowestX, lowest)
                 }
+            } else {
+                didMove = false
             }
             index = end
         }

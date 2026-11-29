@@ -1,14 +1,6 @@
-import AppKit
+import CoreGraphics
 import Foundation
 import SXMBrowserCore
-
-public struct UncheckedSendableImage: @unchecked Sendable {
-    public let image: NSImage
-
-    public init(_ image: NSImage) {
-        self.image = image
-    }
-}
 
 public protocol SXMMatrixReading: Sendable {
     func loadMatrix(
@@ -52,7 +44,7 @@ public protocol RenderBackend: Sendable {
     func image(
         _ matrix: Matrix,
         options: RenderOptions
-    ) async throws -> NSImage
+    ) async throws -> CGImage
 }
 
 public struct DefaultRenderBackend: RenderBackend, Sendable {
@@ -100,26 +92,23 @@ public struct DefaultRenderBackend: RenderBackend, Sendable {
     public func image(
         _ matrix: Matrix,
         options: RenderOptions
-    ) async throws -> NSImage {
-        let rendered = try await runDetachedCancellable(
+    ) async throws -> CGImage {
+        try await runDetachedCancellable(
             priority: .userInitiated
         ) {
-            UncheckedSendableImage(
-                try SXMRenderer.renderProcessedImage(
-                    matrix: matrix,
-                    options: options,
-                    cancellation: .task
-                )
+            try SXMRenderer.renderProcessedImage(
+                matrix: matrix,
+                options: options,
+                cancellation: .task
             )
         }
-        return rendered.image
     }
 }
 
 public struct CoordinatorRenderedFrame {
     public let request: RenderRequestIdentity<SXMMetadata.ID>
     public let configuration: SelectedRenderConfiguration
-    public let image: NSImage
+    public let image: CGImage
     public let stats: HistogramStats?
     public let automaticScaleMin: Double?
     public let automaticScaleMax: Double?
@@ -127,7 +116,7 @@ public struct CoordinatorRenderedFrame {
     public init(
         request: RenderRequestIdentity<SXMMetadata.ID>,
         configuration: SelectedRenderConfiguration,
-        image: NSImage,
+        image: CGImage,
         stats: HistogramStats?,
         automaticScaleMin: Double?,
         automaticScaleMax: Double?
@@ -662,7 +651,7 @@ public final class RenderCoordinator {
 
         imageTask = Task { [weak self] in
             defer { hooks?.didEnd(workID) }
-            let image: NSImage
+            let image: CGImage
             do {
                 image = try await backend.image(
                     matrix,

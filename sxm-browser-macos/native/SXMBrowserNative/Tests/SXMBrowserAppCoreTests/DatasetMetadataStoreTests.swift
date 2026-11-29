@@ -1153,3 +1153,83 @@ func foundationFileAccessFileStampTracksDiskChanges() async throws {
     #expect(secondStamp != firstStamp)
     #expect(try await store.load() == replacementDoc)
 }
+
+@Test
+func backupAndPersistSalvagedDocumentPreservesOriginalBytesAndUnblocksTransactions()
+    async throws
+{
+    let fileURL = temporaryMetadataURL()
+    let rootDir = fileURL.deletingLastPathComponent().deletingLastPathComponent()
+    defer { try? FileManager.default.removeItem(at: rootDir) }
+
+    try FileManager.default.createDirectory(
+        at: fileURL.deletingLastPathComponent(),
+        withIntermediateDirectories: true
+    )
+
+    let validDatasetID = UUID()
+    let validTagID = UUID()
+    let preSalvageJSON = """
+    {
+      "schemaVersion": 1,
+      "lastOpenedDatasetID": "\(validDatasetID.uuidString)",
+      "datasets": [
+        {
+          "id": "\(validDatasetID.uuidString)",
+          "lastKnownPath": "/tmp/SalvagedFolder",
+          "updatedAt": 1700000000000,
+          "tags": [
+            {
+              "id": "\(validTagID.uuidString)",
+              "name": "Keep",
+              "sxmPaths": ["good.sxm", "../escape.sxm"]
+            }
+          ]
+        },
+        {
+          "id": "not-a-uuid",
+          "lastKnownPath": "/tmp/BrokenDataset"
+        }
+      ]
+    }
+    """
+    let preSalvageData = Data(preSalvageJSON.utf8)
+    try preSalvageData.write(to: fileURL)
+
+    let store = DatasetMetadataStore(fileURL: fileURL)
+    let outcome = try await store.loadResilient()
+    #expect(!outcome.salvagedIssues.isEmpty)
+    #expect(outcome.document.datasets.count == 1)
+    #expect(outcome.document.datasets.first?.tags.first?.sxmPaths.map(\.rawValue) == ["good.sxm"])
+
+    let timestamp = Date(timeIntervalSince1970: 1_700_000_000)
+    let backupURL = try await store.backupAndPersistSalvagedDocument(
+        outcome,
+        now: timestamp
+    )
+    #expect(
+        backupURL.lastPathComponent
+            == "metadata-v1.corrupt-20231114-221320.json"
+    )
+    #expect(
+        backupURL.deletingLastPathComponent().standardizedFileURL
+            == fileURL.deletingLastPathComponent().standardizedFileURL
+    )
+    #expect(try Data(contentsOf: backupURL) == preSalvageData)
+
+    let reloaded = try await store.load()
+    #expect(reloaded == outcome.document)
+    #expect(await store.publishedDocument == outcome.document)
+
+    // Subsequent transactions must succeed without throwing .corruptDocument.
+    let reopened = try await store.findOrCreateDataset(
+        forFolderURL: URL(fileURLWithPath: "/tmp/SalvagedFolder")
+    )
+    #expect(reopened.id == validDatasetID)
+
+    let addedTagID = UUID()
+    let updated = try await store.updateDataset(id: validDatasetID) { record in
+        try record.createTag(id: addedTagID, name: "NewTag")
+    }
+    #expect(updated.tags.map(\.name) == ["Keep", "NewTag"])
+}

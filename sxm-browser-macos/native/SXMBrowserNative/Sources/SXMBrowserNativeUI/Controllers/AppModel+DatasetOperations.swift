@@ -59,6 +59,13 @@ extension AppModel {
         NSWorkspace.shared.activateFileViewerSelecting(paths)
     }
 
+    public func revealCorruptMetadataBackupInFinder() {
+        guard let backupURL = dataset.corruptMetadataBackupURL else {
+            return
+        }
+        NSWorkspace.shared.activateFileViewerSelecting([backupURL])
+    }
+
     public func addTagToSelection(_ tagID: UUID) {
         addTag(tagID, to: selectedFiles)
     }
@@ -117,6 +124,8 @@ extension AppModel {
             showScanIssues()
         case .showMetadataDetails:
             showMetadataWarningDetails()
+        case .revealCorruptBackup:
+            revealCorruptMetadataBackupInFinder()
         }
     }
 
@@ -221,7 +230,9 @@ extension AppModel {
         preferredDatasetID: UUID? = nil,
         existingBookmark: Data? = nil,
         initialMetadataWarnings: MetadataWarningCollection =
-            MetadataWarningCollection()
+            MetadataWarningCollection(),
+        initialCorruptBackupURL: URL? = nil,
+        initialRecoveryBanner: UserNotice? = nil
     ) {
         scanTask?.cancel()
         cancelMetadataTransfer(clearImportWorkflow: true)
@@ -234,6 +245,12 @@ extension AppModel {
         dataset.currentSessionID = sessionID
         activeDeleteOperationID = nil
         dataset.isDeletingFiles = false
+        dataset.corruptMetadataBackupURL = initialCorruptBackupURL
+        if let initialRecoveryBanner {
+            var next = noticePresentation
+            next.presentBanner(initialRecoveryBanner)
+            noticePresentation = next
+        }
         renderCoordinator.beginDataset(revision: sessionID)
         viewer.clearFrequencyShiftBoundsCache()
         let openedURL = url.standardizedFileURL
@@ -242,10 +259,6 @@ extension AppModel {
         }
 
         folder = openedURL
-        UserDefaults.standard.set(
-            openedURL.path,
-            forKey: BrowserDefaults.lastFolder
-        )
         datasetLoadState = .loading
         selectedRenderState = .idle
         status = "Scanning folder..."
@@ -267,40 +280,6 @@ extension AppModel {
         thumbnails.invalidateAll()
 
         scanTask = Task {
-            let metadataPreparation: DatasetMetadataPreparation
-            do {
-                metadataPreparation = try await prepareDatasetMetadata(
-                    for: openedURL,
-                    preferredDatasetID: preferredDatasetID,
-                    existingBookmark: existingBookmark,
-                    initialWarnings: initialMetadataWarnings
-                )
-            } catch is CancellationError {
-                return
-            } catch {
-                guard datasetSessionGate.acceptsOpeningResult(
-                    sessionID: sessionID
-                ) else {
-                    return
-                }
-                var warnings = initialMetadataWarnings
-                warnings.append(
-                    "Metadata preparation failed: "
-                        + error.localizedDescription
-                )
-                metadataPreparation = DatasetMetadataPreparation(
-                    record: nil,
-                    warnings: warnings
-                )
-            }
-            guard !Task.isCancelled,
-                  datasetSessionGate.acceptsOpeningResult(
-                    sessionID: sessionID
-                  ) else {
-                return
-            }
-            mergeMetadataWarnings(metadataPreparation.warnings)
-
             do {
                 let parser = self.parser
                 let spectroscopyParser = self.spectroscopyParser
@@ -317,6 +296,45 @@ extension AppModel {
                       ) else {
                     return
                 }
+
+                UserDefaults.standard.set(
+                    openedURL.path,
+                    forKey: BrowserDefaults.lastFolder
+                )
+
+                let metadataPreparation: DatasetMetadataPreparation
+                do {
+                    metadataPreparation = try await prepareDatasetMetadata(
+                        for: openedURL,
+                        preferredDatasetID: preferredDatasetID,
+                        existingBookmark: existingBookmark,
+                        initialWarnings: initialMetadataWarnings
+                    )
+                } catch is CancellationError {
+                    return
+                } catch {
+                    guard datasetSessionGate.acceptsOpeningResult(
+                        sessionID: sessionID
+                    ) else {
+                        return
+                    }
+                    var warnings = initialMetadataWarnings
+                    warnings.append(
+                        "Metadata preparation failed: "
+                            + error.localizedDescription
+                    )
+                    metadataPreparation = DatasetMetadataPreparation(
+                        record: nil,
+                        warnings: warnings
+                    )
+                }
+                guard !Task.isCancelled,
+                      datasetSessionGate.acceptsOpeningResult(
+                        sessionID: sessionID
+                      ) else {
+                    return
+                }
+                mergeMetadataWarnings(metadataPreparation.warnings)
 
                 if let record = metadataPreparation.record {
                     do {
@@ -418,6 +436,9 @@ extension AppModel {
                     if shouldPresentMetadataWarning {
                         actions.append(.showMetadataDetails)
                     }
+                    if dataset.corruptMetadataBackupURL != nil {
+                        actions.append(.revealCorruptBackup)
+                    }
                     _ = presentBanner(
                         title: "Some files need attention",
                         message:
@@ -468,7 +489,21 @@ extension AppModel {
         var bookmark = existingBookmark
 
         let migrationReport = await legacyTagMigrator.migrateIfNeeded()
-        if migrationReport.status == .incomplete {
+        switch migrationReport.status {
+        case .alreadyCompleted, .completed:
+            break
+        case .completedWithIssues:
+            let issueCount = migrationReport.issues.count
+            var migrationMessage =
+                "Legacy tag migration completed with \(issueCount) "
+                + (issueCount == 1 ? "issue" : "issues")
+                + "; invalid legacy entries were skipped."
+            let sampleReasons = migrationReport.issues.prefix(3).map(\.reason)
+            if !sampleReasons.isEmpty {
+                migrationMessage += " " + sampleReasons.joined(separator: "; ")
+            }
+            warnings.append(migrationMessage)
+        case .incomplete:
             var migrationMessage =
                 "Legacy tag migration is incomplete; the original tag data "
                 + "was preserved and migration will retry."
@@ -494,19 +529,40 @@ extension AppModel {
         try Task.checkCancellation()
 
         do {
-            let record: DatasetRecordV1
-            if let preferredDatasetID {
-                record = try await metadataStore.rebindDataset(
-                    id: preferredDatasetID,
-                    toFolderURL: folderURL,
-                    folderBookmark: bookmark
+            let outcome = try await metadataStore.loadResilient()
+            try Task.checkCancellation()
+            var resolvedPreferredDatasetID = preferredDatasetID
+            if !outcome.salvagedIssues.isEmpty {
+                let backupURL =
+                    try await metadataStore.backupAndPersistSalvagedDocument(
+                        outcome
+                    )
+                try Task.checkCancellation()
+                dataset.corruptMetadataBackupURL = backupURL
+                let recovery = Self.salvageRecoveryNotice(
+                    issueCount: outcome.salvagedIssues.count,
+                    backupURL: backupURL
                 )
-            } else {
-                record = try await metadataStore.findOrCreateDataset(
-                    forFolderURL: folderURL,
-                    folderBookmark: bookmark
+                warnings.append(recovery.warning)
+                _ = presentBanner(
+                    title: recovery.banner.title,
+                    message: recovery.banner.message,
+                    severity: recovery.banner.severity,
+                    actions: recovery.banner.actions
                 )
+                if let preferredID = resolvedPreferredDatasetID,
+                   !outcome.document.datasets.contains(where: {
+                       $0.id == preferredID
+                   }) {
+                    resolvedPreferredDatasetID = nil
+                }
             }
+
+            let record = try await upsertDatasetRecord(
+                for: folderURL,
+                preferredDatasetID: resolvedPreferredDatasetID,
+                bookmark: bookmark
+            )
             try Task.checkCancellation()
             return DatasetMetadataPreparation(
                 record: record,
@@ -514,6 +570,44 @@ extension AppModel {
             )
         } catch is CancellationError {
             throw CancellationError()
+        } catch DatasetMetadataStoreError.corruptDocument {
+            do {
+                let backupURL =
+                    try await metadataStore.backupCorruptDocumentAndReset()
+                try Task.checkCancellation()
+                dataset.corruptMetadataBackupURL = backupURL
+                let recovery = Self.corruptResetRecoveryNotice(
+                    backupURL: backupURL
+                )
+                warnings.append(recovery.warning)
+                _ = presentBanner(
+                    title: recovery.banner.title,
+                    message: recovery.banner.message,
+                    severity: recovery.banner.severity,
+                    actions: recovery.banner.actions
+                )
+                let record = try await upsertDatasetRecord(
+                    for: folderURL,
+                    preferredDatasetID: nil,
+                    bookmark: bookmark
+                )
+                try Task.checkCancellation()
+                return DatasetMetadataPreparation(
+                    record: record,
+                    warnings: warnings
+                )
+            } catch is CancellationError {
+                throw CancellationError()
+            } catch {
+                warnings.append(
+                    "Metadata is read-only for this folder: "
+                        + error.localizedDescription
+                )
+                return DatasetMetadataPreparation(
+                    record: nil,
+                    warnings: warnings
+                )
+            }
         } catch {
             warnings.append(
                 "Metadata is read-only for this folder: "
@@ -528,11 +622,34 @@ extension AppModel {
 
     internal func restoreStartupFolder(requestID: UUID) async {
         var warnings = MetadataWarningCollection()
+        var recoveryBackupURL: URL?
+        var recoveryBanner: UserNotice?
 
         do {
-            if let record = try await metadataStore.lastOpenedDataset() {
-                guard startupRequestIsCurrent(requestID) else { return }
+            let outcome = try await metadataStore.loadResilient()
+            guard startupRequestIsCurrent(requestID) else { return }
 
+            if !outcome.salvagedIssues.isEmpty {
+                let backupURL =
+                    try await metadataStore.backupAndPersistSalvagedDocument(
+                        outcome
+                    )
+                guard startupRequestIsCurrent(requestID) else { return }
+                recoveryBackupURL = backupURL
+                dataset.corruptMetadataBackupURL = backupURL
+                let recovery = Self.salvageRecoveryNotice(
+                    issueCount: outcome.salvagedIssues.count,
+                    backupURL: backupURL
+                )
+                warnings.append(recovery.warning)
+                recoveryBanner = recovery.banner
+            }
+
+            let lastOpenedRecord = outcome.document.lastOpenedDatasetID.flatMap {
+                id in
+                outcome.document.datasets.first { $0.id == id }
+            }
+            if let record = lastOpenedRecord {
                 if let storedBookmark = record.folderBookmark {
                     do {
                         if let resolution = try await resolveFolderBookmark(
@@ -580,7 +697,9 @@ extension AppModel {
                                     requestID: requestID,
                                     datasetID: record.id,
                                     bookmark: bookmark,
-                                    warnings: warnings
+                                    warnings: warnings,
+                                    corruptBackupURL: recoveryBackupURL,
+                                    recoveryBanner: recoveryBanner
                                 )
                                 return
                             }
@@ -620,13 +739,36 @@ extension AppModel {
                         requestID: requestID,
                         datasetID: record.id,
                         bookmark: nil,
-                        warnings: warnings
+                        warnings: warnings,
+                        corruptBackupURL: recoveryBackupURL,
+                        recoveryBanner: recoveryBanner
                     )
                     return
                 }
             }
         } catch is CancellationError {
             return
+        } catch DatasetMetadataStoreError.corruptDocument {
+            guard startupRequestIsCurrent(requestID) else { return }
+            do {
+                let backupURL =
+                    try await metadataStore.backupCorruptDocumentAndReset()
+                guard startupRequestIsCurrent(requestID) else { return }
+                recoveryBackupURL = backupURL
+                dataset.corruptMetadataBackupURL = backupURL
+                let recovery = Self.corruptResetRecoveryNotice(
+                    backupURL: backupURL
+                )
+                warnings.append(recovery.warning)
+                recoveryBanner = recovery.banner
+            } catch is CancellationError {
+                return
+            } catch {
+                warnings.append(
+                    "Saved dataset metadata could not be loaded: "
+                        + error.localizedDescription
+                )
+            }
         } catch {
             warnings.append(
                 "Saved dataset metadata could not be loaded: "
@@ -646,7 +788,9 @@ extension AppModel {
             openStartupFolderCandidate(
                 savedFolder,
                 requestID: requestID,
-                warnings: warnings
+                warnings: warnings,
+                corruptBackupURL: recoveryBackupURL,
+                recoveryBanner: recoveryBanner
             )
             return
         }
@@ -655,14 +799,22 @@ extension AppModel {
             openStartupFolderCandidate(
                 exampleFolder,
                 requestID: requestID,
-                warnings: warnings
+                warnings: warnings,
+                corruptBackupURL: recoveryBackupURL,
+                recoveryBanner: recoveryBanner
             )
             return
         }
 
         startupRequestID = nil
         startupTask = nil
+        dataset.corruptMetadataBackupURL = recoveryBackupURL
         resetMetadataWarnings(to: warnings)
+        if let recoveryBanner {
+            var next = noticePresentation
+            next.presentBanner(recoveryBanner)
+            noticePresentation = next
+        }
     }
 
     internal func openStartupFolderCandidate(
@@ -670,7 +822,9 @@ extension AppModel {
         requestID: UUID,
         datasetID: UUID? = nil,
         bookmark: Data? = nil,
-        warnings: MetadataWarningCollection
+        warnings: MetadataWarningCollection,
+        corruptBackupURL: URL? = nil,
+        recoveryBanner: UserNotice? = nil
     ) {
         guard startupRequestIsCurrent(requestID) else { return }
         startupRequestID = nil
@@ -679,8 +833,73 @@ extension AppModel {
             folderURL,
             preferredDatasetID: datasetID,
             existingBookmark: bookmark,
-            initialMetadataWarnings: warnings
+            initialMetadataWarnings: warnings,
+            initialCorruptBackupURL: corruptBackupURL,
+            initialRecoveryBanner: recoveryBanner
         )
+    }
+
+    private func upsertDatasetRecord(
+        for folderURL: URL,
+        preferredDatasetID: UUID?,
+        bookmark: Data?
+    ) async throws -> DatasetRecordV1 {
+        if let preferredDatasetID {
+            do {
+                return try await metadataStore.rebindDataset(
+                    id: preferredDatasetID,
+                    toFolderURL: folderURL,
+                    folderBookmark: bookmark
+                )
+            } catch DatasetMetadataValidationError.datasetNotFound {
+                return try await metadataStore.findOrCreateDataset(
+                    forFolderURL: folderURL,
+                    folderBookmark: bookmark
+                )
+            }
+        }
+        return try await metadataStore.findOrCreateDataset(
+            forFolderURL: folderURL,
+            folderBookmark: bookmark
+        )
+    }
+
+    private static func salvageRecoveryNotice(
+        issueCount: Int,
+        backupURL: URL
+    ) -> (warning: String, banner: UserNotice) {
+        let issueNoun = issueCount == 1 ? "issue" : "issues"
+        let entryNoun = issueCount == 1 ? "entry" : "entries"
+        let warning =
+            "Recovered partially corrupt metadata (\(issueCount) "
+            + "\(issueNoun)). Original file backed up to "
+            + "\(backupURL.lastPathComponent)."
+        let banner = UserNotice(
+            title: "Metadata recovered with warnings",
+            message:
+                "Skipped \(issueCount) corrupt metadata \(entryNoun). "
+                + "Backup saved to \(backupURL.lastPathComponent).",
+            severity: .warning,
+            actions: [.revealCorruptBackup, .showMetadataDetails]
+        )
+        return (warning, banner)
+    }
+
+    private static func corruptResetRecoveryNotice(
+        backupURL: URL
+    ) -> (warning: String, banner: UserNotice) {
+        let warning =
+            "Metadata file was corrupt and reset to an empty store. "
+            + "Corrupt file backed up to \(backupURL.lastPathComponent)."
+        let banner = UserNotice(
+            title: "Metadata store was corrupt and reset",
+            message:
+                "The unreadable metadata file was backed up to "
+                + "\(backupURL.lastPathComponent).",
+            severity: .error,
+            actions: [.revealCorruptBackup, .showMetadataDetails]
+        )
+        return (warning, banner)
     }
 
     internal func startupRequestIsCurrent(_ requestID: UUID) -> Bool {
@@ -735,6 +954,7 @@ extension AppModel {
     }
 
     internal func firstAvailableExampleFolder() -> URL? {
+#if DEBUG
         let appParent = Bundle.main.bundleURL.deletingLastPathComponent()
         let workspaceParent = appParent.deletingLastPathComponent()
         let cwd = URL(
@@ -759,6 +979,9 @@ extension AppModel {
             relativeCandidates.map { base.appendingPathComponent($0).standardizedFileURL }
         }
         return candidates.lazy.compactMap(existingDirectory(at:)).first
+#else
+        return nil
+#endif
     }
 
     internal func stopSecurityScopedFolderAccess() {

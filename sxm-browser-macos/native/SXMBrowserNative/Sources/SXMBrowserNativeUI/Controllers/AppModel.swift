@@ -120,6 +120,7 @@ public final class AppModel {
 
     public init(
         metadataStore: DatasetMetadataStore = DatasetMetadataStore(),
+        legacyTagMigrator: LegacyTagMigrator? = nil,
         folderBookmarker: any FolderBookmarking = MacOSFolderBookmarker(),
         renderCoordinator: RenderCoordinator = RenderCoordinator(),
         thumbnailPipeline: ThumbnailPipeline? = nil
@@ -134,7 +135,7 @@ public final class AppModel {
         self.spectroscopy = spectroscopy
         self.thumbnails = thumbnails
         self.metadataStore = metadataStore
-        self.legacyTagMigrator = LegacyTagMigrator(metadataStore: metadataStore)
+        self.legacyTagMigrator = legacyTagMigrator ?? LegacyTagMigrator(metadataStore: metadataStore)
         self.folderBookmarker = folderBookmarker
 
         dataset.associatedSpectraProvider = { [weak spectroscopy, weak dataset] file in
