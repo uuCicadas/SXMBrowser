@@ -240,7 +240,7 @@ public final class RenderCoordinator {
     private let makeMatrixCache: MatrixCacheFactory
     private let testHooks: RenderCoordinatorTestHooks?
 
-    private var matrixCache: MatrixLoadCache
+    private(set) var matrixCache: MatrixLoadCache
     private var renderRequestGate: RenderRequestGate<SXMMetadata.ID>
     private var histogramRequestGate:
         HistogramRequestGate<SXMMetadata.ID>
@@ -393,7 +393,8 @@ public final class RenderCoordinator {
     public func matrix(
         for file: SXMMetadata,
         key: MatrixKey,
-        priority: TaskPriority? = nil
+        priority: TaskPriority? = nil,
+        cachePolicy: MatrixCachePolicy = .primary
     ) async throws -> Matrix {
         let cache = matrixCache
         let revision = renderRequestGate.datasetRevision
@@ -404,7 +405,8 @@ public final class RenderCoordinator {
             datasetRevision: revision,
             cache: cache,
             reader: reader,
-            priority: priority
+            priority: priority,
+            cachePolicy: cachePolicy
         )
         try Task.checkCancellation()
         guard revision == renderRequestGate.datasetRevision,
@@ -472,7 +474,8 @@ public final class RenderCoordinator {
                     datasetRevision: key.datasetRevision,
                     cache: cache,
                     reader: reader,
-                    priority: .userInitiated
+                    priority: .userInitiated,
+                    cachePolicy: .primary
                 )
             } catch is CancellationError {
                 throw CancellationError()
@@ -590,7 +593,8 @@ public final class RenderCoordinator {
         datasetRevision: UUID,
         cache: MatrixLoadCache,
         reader: any SXMMatrixReading,
-        priority: TaskPriority?
+        priority: TaskPriority?,
+        cachePolicy: MatrixCachePolicy
     ) async throws -> Matrix {
         let cacheKey = MatrixCacheKey(
             datasetRevision: datasetRevision,
@@ -601,7 +605,8 @@ public final class RenderCoordinator {
         )
         return try await cache.matrix(
             for: cacheKey,
-            priority: priority
+            priority: priority,
+            cachePolicy: cachePolicy
         ) {
             try await reader.loadMatrix(file, key: key)
         }
