@@ -475,3 +475,144 @@ func renderCoordinatorProcessedSampleLooksUpCoordinatesAndGuardsBounds() async {
     coordinator.discardProcessedData()
     #expect(coordinator.processedSample(atPixelX: 0, y: 0, for: processedKey) == nil)
 }
+
+@MainActor
+@Test
+func paletteScopeAndPreviewDefaultsSyncMatchingChannelsAndPersistPreferences() throws {
+    let suiteName = "WaveM4aPaletteTests-\(UUID().uuidString)"
+    let defaults = try #require(UserDefaults(suiteName: suiteName))
+    defer { defaults.removePersistentDomain(forName: suiteName) }
+
+    let model = AppModel(persistsLastFolder: false, userDefaults: defaults)
+    #expect(model.paletteScope == .currentImage)
+    #expect(model.afmPreviewPalette == .gray)
+    #expect(model.showsScreenColorbar == false)
+    #expect(model.showsHoverReadout == false)
+    #expect(model.previewPalette(for: "Z") == .duskViolet)
+    #expect(model.previewPalette(for: "OC_M1_Freq._Shift") == .gray)
+
+    let stmFile = makeTestSXM(filename: "stm.sxm")
+    let afmFile = SXMMetadata(
+        path: URL(fileURLWithPath: "/tmp/sxm-test/afm.sxm"),
+        filename: "afm.sxm",
+        header: [:],
+        recordedTime: nil,
+        modifiedTime: Date(timeIntervalSince1970: 1_700_000_000),
+        pixels: (width: 112, height: 112),
+        scanRange: (x: 4e-9, y: 4e-9),
+        scanOffset: nil,
+        scanAngle: nil,
+        scanDir: "down",
+        zControllerOn: false,
+        channels: [
+            SXMChannel(
+                name: "OC_M1_Freq._Shift",
+                unit: "Hz",
+                directions: [.fwd, .bwd],
+                kind: .afm
+            ),
+        ],
+        defaultChannel: "OC_M1_Freq._Shift"
+    )
+    model.dataset.files = [stmFile, afmFile]
+    model.select(stmFile)
+
+    let initialToken = model.thumbnails.invalidationToken(for: stmFile.id)
+
+    // Applying a palette under `.currentImage` updates only selectedPalette without invalidating grid thumbnails.
+    model.applyPalette(.ember, scope: .currentImage)
+    #expect(model.paletteScope == .currentImage)
+    #expect(model.selectedPalette == .ember)
+    #expect(model.stmPreviewPalette == .duskViolet)
+    #expect(model.afmPreviewPalette == .gray)
+    #expect(model.thumbnails.invalidationToken(for: stmFile.id) == initialToken)
+
+    // Switching scope to `.allSimilarChannels` syncs `stmPreviewPalette` to `selectedPalette` and invalidates thumbnails.
+    model.setPaletteScope(.allSimilarChannels)
+    #expect(model.paletteScope == .allSimilarChannels)
+    #expect(model.stmPreviewPalette == .ember)
+    #expect(model.previewPalette(for: "Z") == .ember)
+    #expect(model.afmPreviewPalette == .gray)
+    let afterSTMToken = model.thumbnails.invalidationToken(for: stmFile.id)
+    #expect(afterSTMToken != initialToken)
+
+    // Applying palette on an AFM channel with `.allSimilarChannels` updates `afmPreviewPalette` only.
+    model.select(afmFile)
+    #expect(model.selectedChannel == "OC_M1_Freq._Shift")
+    model.applyPalette(.coolwarm, scope: .allSimilarChannels)
+    #expect(model.selectedPalette == .coolwarm)
+    #expect(model.afmPreviewPalette == .coolwarm)
+    #expect(model.previewPalette(for: "OC_M1_Freq._Shift") == .coolwarm)
+    #expect(model.stmPreviewPalette == .ember)
+    #expect(model.thumbnails.invalidationToken(for: afmFile.id) != afterSTMToken)
+
+    // Toggles and preferences reload cleanly from UserDefaults.
+    model.showsScreenColorbar = true
+    model.showsHoverReadout = true
+    let reloaded = AppModel(persistsLastFolder: false, userDefaults: defaults)
+    #expect(reloaded.paletteScope == .allSimilarChannels)
+    #expect(reloaded.stmPreviewPalette == .ember)
+    #expect(reloaded.afmPreviewPalette == .coolwarm)
+    #expect(reloaded.showsScreenColorbar == true)
+    #expect(reloaded.showsHoverReadout == true)
+}
+
+@MainActor
+@Test
+func viewerCursorAnchoredZoomAndFitActualSizeTogglePreserveAnchorAndMode() async throws {
+    let sourceMatrix = Matrix(
+        width: 200,
+        height: 100,
+        values: Array(repeating: 1.0, count: 20_000)
+    )
+    let coordinator = RenderCoordinator(
+        matrixReader: InMemorySampleReader(matrix: sourceMatrix),
+        backend: InMemorySampleBackend()
+    )
+    let suiteName = "WaveM4aZoomTests-\(UUID().uuidString)"
+    let defaults = try #require(UserDefaults(suiteName: suiteName))
+    defer { defaults.removePersistentDomain(forName: suiteName) }
+
+    let model = AppModel(
+        renderCoordinator: coordinator,
+        persistsLastFolder: false,
+        userDefaults: defaults
+    )
+    let file = makeTestSXM(filename: "zoom-anchor.sxm")
+    model.dataset.files = [file]
+    model.select(file)
+    model.setMode(.single)
+
+    for _ in 0..<200 where model.selectedImage == nil {
+        await Task.yield()
+        try? await Task.sleep(for: .milliseconds(2))
+    }
+    #expect(model.selectedImage != nil)
+
+    model.reconcileViewerGeometry(
+        imageSize: CGSize(width: 200, height: 100),
+        viewportSize: CGSize(width: 400, height: 200)
+    )
+    #expect(model.viewerTransform.mode == .fit)
+    #expect(abs(model.viewerTransform.scale - 2.0) < 1e-6)
+
+    // Toggling from `.fit` switches to 100% (`.custom` at scale 1.0).
+    let anchor = ViewerPoint(x: 120, y: 70)
+    model.toggleViewerFitOrActualSize(around: anchor)
+    #expect(model.viewerTransform.mode == .custom)
+    #expect(abs(model.viewerTransform.scale - 1.0) < 1e-6)
+
+    // Zooming in by 2x around an off-center anchor keeps the underlying image point pinned under the cursor.
+    model.zoomViewer(by: 2.0, around: anchor)
+    let zoomedImagePoint = try #require(model.viewerTransform.imagePoint(at: anchor))
+    model.zoomViewer(by: 2.0, around: anchor)
+    let furtherZoomedImagePoint = try #require(model.viewerTransform.imagePoint(at: anchor))
+    #expect(abs(model.viewerTransform.scale - 4.0) < 1e-6)
+    #expect(abs(zoomedImagePoint.x - furtherZoomedImagePoint.x) < 1e-6)
+    #expect(abs(zoomedImagePoint.y - furtherZoomedImagePoint.y) < 1e-6)
+
+    // Toggling again from `.custom` returns to `.fit`.
+    model.toggleViewerFitOrActualSize(around: anchor)
+    #expect(model.viewerTransform.mode == .fit)
+    #expect(abs(model.viewerTransform.scale - 2.0) < 1e-6)
+}
