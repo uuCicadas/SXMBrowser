@@ -205,3 +205,108 @@ func batchPlanIsAllOrNothingAndPreservesUnrelatedAssociations() throws {
         )
     }
 }
+
+@Test
+func removalPlanFiltersResolvedDATPathsAndPreservesUnrelatedAssociations() throws {
+    let folder = URL(fileURLWithPath: "/tmp/Removal")
+    let targetSXMID = UUID()
+    let manualDATID = UUID()
+    let missingTargetDATID = UUID()
+    let untouchedDATID = UUID()
+    let index = try associationIndex(
+        folder: folder,
+        sxmItems: [(targetSXMID, "target.sxm")],
+        datItems: [
+            (manualDATID, "manual.dat"),
+            (missingTargetDATID, "missing.dat"),
+            (untouchedDATID, "untouched.dat"),
+        ]
+    )
+    let existing = [
+        try DatasetManualAssociationV1(
+            datPath: "manual.dat",
+            sxmPath: "target.sxm"
+        ),
+        try DatasetManualAssociationV1(
+            datPath: "missing.dat",
+            sxmPath: "deleted.sxm"
+        ),
+        try DatasetManualAssociationV1(
+            datPath: "untouched.dat",
+            sxmPath: "target.sxm"
+        ),
+    ]
+
+    let plan = ManualAssociationRemovalPlan(
+        datIDs: [manualDATID, missingTargetDATID],
+        pathIndex: index,
+        existing: existing
+    )
+
+    #expect(plan.removedCount == 2)
+    #expect(
+        plan.associations == [
+            try DatasetManualAssociationV1(
+                datPath: "untouched.dat",
+                sxmPath: "target.sxm"
+            ),
+        ]
+    )
+
+    let projection = ManualSpectrumAssociationProjection(
+        associations: plan.associations,
+        pathIndex: index,
+        availableSXMIDs: [targetSXMID]
+    )
+    #expect(
+        projection.resolution(forDATID: manualDATID)
+            == .automaticAllowed
+    )
+    #expect(
+        projection.resolution(forDATID: missingTargetDATID)
+            == .automaticAllowed
+    )
+    #expect(
+        projection.resolution(forDATID: untouchedDATID)
+            == .manual(sxmID: targetSXMID)
+    )
+}
+
+@Test
+func removalPlanIgnoresUnknownAndUnassociatedDATIDs() throws {
+    let folder = URL(fileURLWithPath: "/tmp/RemovalNoop")
+    let targetSXMID = UUID()
+    let associatedDATID = UUID()
+    let automaticDATID = UUID()
+    let unknownDATID = UUID()
+    let index = try associationIndex(
+        folder: folder,
+        sxmItems: [(targetSXMID, "target.sxm")],
+        datItems: [
+            (associatedDATID, "associated.dat"),
+            (automaticDATID, "automatic.dat"),
+        ]
+    )
+    let existing = [
+        try DatasetManualAssociationV1(
+            datPath: "associated.dat",
+            sxmPath: "target.sxm"
+        ),
+    ]
+
+    let noopPlan = ManualAssociationRemovalPlan(
+        datIDs: [automaticDATID, unknownDATID],
+        pathIndex: index,
+        existing: existing
+    )
+    #expect(noopPlan.removedCount == 0)
+    #expect(noopPlan.associations == existing)
+
+    let emptyPlan = ManualAssociationRemovalPlan(
+        datIDs: [],
+        pathIndex: index,
+        existing: existing
+    )
+    #expect(emptyPlan.removedCount == 0)
+    #expect(emptyPlan.associations == existing)
+}
