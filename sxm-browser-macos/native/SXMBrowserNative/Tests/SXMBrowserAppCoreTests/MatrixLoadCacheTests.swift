@@ -10,18 +10,26 @@ private enum MatrixLoadTestError: Error {
 private actor ControlledMatrixLoader {
     private(set) var invocationCount = 0
     private var continuation: CheckedContinuation<Matrix, Never>?
+    private var pendingMatrix: Matrix?
 
     func load() async -> Matrix {
         invocationCount += 1
+        if let pendingMatrix {
+            self.pendingMatrix = nil
+            return pendingMatrix
+        }
         return await withCheckedContinuation { continuation in
             self.continuation = continuation
         }
     }
 
     func succeed(with matrix: Matrix) {
-        let continuation = continuation
-        self.continuation = nil
-        continuation?.resume(returning: matrix)
+        if let continuation {
+            self.continuation = nil
+            continuation.resume(returning: matrix)
+        } else {
+            pendingMatrix = matrix
+        }
     }
 }
 
@@ -409,7 +417,9 @@ func clearingCacheRejectsLateCompletionFromOlderGeneration() async throws {
     }
     #expect(
         await eventually {
-            await cache.activeWaiterCount(for: key) == 1
+            let waiterCount = await cache.activeWaiterCount(for: key)
+            let invocations = await loader.invocationCount
+            return waiterCount == 1 && invocations == 1
         }
     )
 
