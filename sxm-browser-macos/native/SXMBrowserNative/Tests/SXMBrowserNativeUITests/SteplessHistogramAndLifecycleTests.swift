@@ -1,4 +1,5 @@
 import AppKit
+import CoreGraphics
 import Foundation
 import SXMBrowserAppCore
 import SXMBrowserCore
@@ -104,9 +105,9 @@ private struct CoalescingTestRenderBackend: RenderBackend {
     func image(
         _ matrix: Matrix,
         options: RenderOptions
-    ) async throws -> NSImage {
+    ) async throws -> CGImage {
         await probe.enterImageRender(vmin: options.vmin, vmax: options.vmax)
-        return NSImage(size: NSSize(width: matrix.width, height: matrix.height))
+        return makeTestImage(width: matrix.width, height: matrix.height)
     }
 }
 

@@ -222,7 +222,7 @@ func migratesUnicodeOfflineFilesAndMultipleFoldersInStableOrder()
 }
 
 @Test
-func pathComponentBoundaryAndUnsafeMembersProduceIssuesWithoutCompletion()
+func pathComponentBoundaryAndUnsafeMembersCompleteWithIssues()
     async throws
 {
     let validEntry = try legacyEntry(
@@ -265,8 +265,8 @@ func pathComponentBoundaryAndUnsafeMembersProduceIssuesWithoutCompletion()
     let document = try await testStore.store.load()
     let migrated = try dataset(in: document, at: "/data/run")
 
-    #expect(report.status == .incomplete)
-    #expect(!defaults.marker)
+    #expect(report.status == .completedWithIssues)
+    #expect(defaults.marker)
     #expect(report.issues.contains { $0.stage == .legacyKey })
     #expect(
         report.issues.filter { $0.stage == .legacyPayload }.count == 2
@@ -280,7 +280,7 @@ func pathComponentBoundaryAndUnsafeMembersProduceIssuesWithoutCompletion()
 }
 
 @Test
-func invalidFolderKeyAndInvalidTagNameNeverMarkComplete() async throws {
+func invalidFolderKeyAndInvalidTagNameMarkCompleteWithIssues() async throws {
     let relativeFolderKey = LegacyTagDefaultsEntry(
         key: legacyKey(folderPath: "relative/folder"),
         data: try JSONEncoder().encode(
@@ -307,10 +307,65 @@ func invalidFolderKeyAndInvalidTagNameNeverMarkComplete() async throws {
         defaults: defaults
     ).migrateIfNeeded()
 
-    #expect(report.status == .incomplete)
-    #expect(!defaults.marker)
+    #expect(report.status == .completedWithIssues)
+    #expect(defaults.marker)
     #expect(report.issues.contains { $0.stage == .legacyKey })
     #expect(report.issues.contains { $0.stage == .tagName })
+}
+
+@Test
+func deletedMigratedTagDoesNotResurrectAfterMigrationCompletedWithIssues()
+    async throws
+{
+    let validEntry = try legacyEntry(
+        folderPath: "/data/run",
+        tagNames: ["Keep"],
+        members: ["Keep": ["/data/run/image.sxm"]]
+    )
+    let malformedEntry = LegacyTagDefaultsEntry(
+        key: legacyKey(folderPath: "/data/malformed"),
+        data: Data("{corrupt-legacy-json".utf8)
+    )
+    let defaults = TestLegacyTagDefaults(
+        entries: [validEntry, malformedEntry]
+    )
+    let testStore = try MigrationTestStore()
+    defer { testStore.remove() }
+    let migrator = LegacyTagMigrator(
+        metadataStore: testStore.store,
+        defaults: defaults,
+        now: { migrationDate }
+    )
+
+    let firstReport = await migrator.migrateIfNeeded()
+    #expect(firstReport.status == .completedWithIssues)
+    #expect(firstReport.issues.map(\.stage) == [.legacyPayload])
+    #expect(defaults.marker)
+
+    let migratedDocument = try await testStore.store.load()
+    let migratedDataset = try dataset(in: migratedDocument, at: "/data/run")
+    let keepTag = try #require(
+        migratedDataset.tags.first { $0.name == "Keep" }
+    )
+
+    _ = try await testStore.store.updateDataset(
+        id: migratedDataset.id,
+        updatedAt: migrationDate.addingTimeInterval(60)
+    ) { record in
+        _ = record.deleteTag(id: keepTag.id)
+    }
+
+    let afterDelete = try await testStore.store.load()
+    #expect(try dataset(in: afterDelete, at: "/data/run").tags.isEmpty)
+
+    let secondReport = await migrator.migrateIfNeeded()
+    #expect(secondReport.status == .alreadyCompleted)
+    #expect(secondReport.issues.isEmpty)
+    #expect(defaults.snapshotCount == 1)
+    #expect(defaults.markerWriteCount == 1)
+
+    let afterSecondRun = try await testStore.store.load()
+    #expect(try dataset(in: afterSecondRun, at: "/data/run").tags.isEmpty)
 }
 
 @Test

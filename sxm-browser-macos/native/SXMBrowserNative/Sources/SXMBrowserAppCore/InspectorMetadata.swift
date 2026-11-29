@@ -409,3 +409,253 @@ public struct InspectorMetadataPresentation:
         )
     }
 }
+
+/// Lightweight card metadata summary that extracts only `BIAS`, `Z-CONTROLLER` setpoint,
+/// and timestamp via direct key lookups without normalizing or sorting `rawHeaderEntries`.
+public struct SXMCardSummary: Equatable, Sendable {
+    public let sampleBiasVolts: Double?
+    public let setpointValue: Double?
+    public let setpointUnit: String?
+    public let setpointRawText: String?
+    public let timestamp: Date
+
+    public init(
+        sampleBiasVolts: Double?,
+        setpointValue: Double?,
+        setpointUnit: String?,
+        setpointRawText: String?,
+        timestamp: Date
+    ) {
+        self.sampleBiasVolts = sampleBiasVolts
+        self.setpointValue = setpointValue
+        self.setpointUnit = setpointUnit
+        self.setpointRawText = setpointRawText
+        self.timestamp = timestamp
+    }
+
+    /// Initializes a lightweight card summary directly from `SXMMetadata` using O(1) header lookups.
+    public init(metadata: SXMMetadata) {
+        let header = metadata.header
+        if let rawBias = Self.headerValue(
+            in: header,
+            keys: ["BIAS", "Bias>Bias (V)", "Bias>Bias"]
+        ), let parsedBias = parseEngineeringDouble(rawBias), parsedBias.isFinite {
+            sampleBiasVolts = parsedBias
+        } else {
+            sampleBiasVolts = nil
+        }
+
+        let explicitSetpointText = Self.headerValue(
+            in: header,
+            keys: ["Z-Controller>Setpoint"]
+        )
+        let explicitSetpointUnit = Self.headerValue(
+            in: header,
+            keys: ["Z-Controller>Setpoint unit"]
+        )
+        let rowSetpoint = Self.parseZControllerSetpoint(
+            Self.headerValue(in: header, keys: ["Z-CONTROLLER"])
+        )
+
+        if let explicitSetpointText,
+           let parsedSetpoint = parseEngineeringDouble(explicitSetpointText),
+           parsedSetpoint.isFinite {
+            setpointValue = parsedSetpoint
+            setpointUnit = explicitSetpointUnit ?? rowSetpoint.unit
+            if let unit = setpointUnit, !unit.isEmpty {
+                setpointRawText = "\(explicitSetpointText) \(unit)"
+            } else {
+                setpointRawText = explicitSetpointText
+            }
+        } else {
+            setpointValue = rowSetpoint.value
+            setpointUnit = explicitSetpointUnit ?? rowSetpoint.unit
+            setpointRawText = rowSetpoint.rawText ?? explicitSetpointText
+        }
+
+        timestamp = metadata.recordedTime ?? metadata.modifiedTime
+    }
+
+    public var formattedBias: String? {
+        sampleBiasVolts.map { Self.formattedSI($0, unit: "V") }
+    }
+
+    public var formattedSetpoint: String? {
+        if let value = setpointValue,
+           let unit = setpointUnit,
+           !unit.isEmpty {
+            if ["A", "V", "Hz", "m"].contains(unit) {
+                return Self.formattedSI(value, unit: unit)
+            }
+            return "\(Self.formattedSI(value, unit: "")) \(unit)"
+        }
+        if let value = setpointValue {
+            return Self.formattedSI(value, unit: "")
+        }
+        if let raw = setpointRawText?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !raw.isEmpty {
+            return raw
+        }
+        return nil
+    }
+
+    public var formattedBiasAndSetpoint: String? {
+        let parts = [formattedBias, formattedSetpoint].compactMap { $0 }
+        return parts.isEmpty ? nil : parts.joined(separator: " · ")
+    }
+
+    public func formattedTimestamp(
+        relativeTo referenceDate: Date = Date(),
+        calendar: Calendar = .current
+    ) -> String {
+        guard timestamp != .distantPast else { return "—" }
+        let components = calendar.dateComponents(
+            [.year, .month, .day, .hour, .minute],
+            from: timestamp
+        )
+        let year = components.year ?? 0
+        let month = components.month ?? 0
+        let day = components.day ?? 0
+        let hour = components.hour ?? 0
+        let minute = components.minute ?? 0
+
+        if calendar.isDate(timestamp, inSameDayAs: referenceDate) {
+            return String(
+                format: "%02d:%02d",
+                locale: Locale(identifier: "en_US_POSIX"),
+                hour,
+                minute
+            )
+        }
+        if year == calendar.component(.year, from: referenceDate) {
+            return String(
+                format: "%02d-%02d %02d:%02d",
+                locale: Locale(identifier: "en_US_POSIX"),
+                month,
+                day,
+                hour,
+                minute
+            )
+        }
+        return String(
+            format: "%04d-%02d-%02d",
+            locale: Locale(identifier: "en_US_POSIX"),
+            year,
+            month,
+            day
+        )
+    }
+
+    /// Formats a finite value using SI prefixes with unified `"µ"` and no `1e+02` threshold jump.
+    public static func formattedSI(
+        _ value: Double,
+        unit: String,
+        maxFractionDigits: Int = 2
+    ) -> String {
+        guard value.isFinite else { return "—" }
+        let suffix = unit.isEmpty ? "" : " \(unit)"
+        if value == 0 || abs(value) < 1e-18 {
+            return "0\(suffix)"
+        }
+        let absValue = abs(value)
+        if let prefix = siPrefixes.first(where: { absValue >= $0.scale * 0.9995 }) {
+            let scaled = value / prefix.scale
+            let number = formatScalar(scaled, maxFractionDigits: maxFractionDigits)
+            let prefixedUnit = "\(prefix.symbol)\(unit)"
+            return prefixedUnit.isEmpty ? number : "\(number) \(prefixedUnit)"
+        }
+        return "\(String(format: "%.2e", locale: Locale(identifier: "en_US_POSIX"), value))\(suffix)"
+    }
+
+    private static let siPrefixes: [(scale: Double, symbol: String)] = [
+        (1e9, "G"),
+        (1e6, "M"),
+        (1e3, "k"),
+        (1.0, ""),
+        (1e-3, "m"),
+        (1e-6, "µ"),
+        (1e-9, "n"),
+        (1e-12, "p"),
+        (1e-15, "f"),
+    ]
+
+    private static func formatScalar(_ value: Double, maxFractionDigits: Int) -> String {
+        let magnitude = abs(value)
+        let digits: Int
+        if magnitude >= 100 {
+            digits = 0
+        } else if magnitude >= 10 {
+            digits = min(maxFractionDigits, 1)
+        } else {
+            digits = maxFractionDigits
+        }
+        var text = String(format: "%.*f", locale: Locale(identifier: "en_US_POSIX"), digits, value)
+        if text.contains(".") {
+            while text.last == "0" { text.removeLast() }
+            if text.last == "." { text.removeLast() }
+        }
+        return text == "-0" ? "0" : text
+    }
+
+    private static func headerValue(
+        in header: [String: String],
+        keys: [String]
+    ) -> String? {
+        for key in keys {
+            if let direct = header[key]?.trimmingCharacters(in: .whitespacesAndNewlines),
+               !direct.isEmpty {
+                return direct
+            }
+            if let wrapped = header[":\(key):"]?.trimmingCharacters(in: .whitespacesAndNewlines),
+               !wrapped.isEmpty {
+                return wrapped
+            }
+        }
+        return nil
+    }
+
+    private static func parseZControllerSetpoint(
+        _ raw: String?
+    ) -> (value: Double?, unit: String?, rawText: String?) {
+        guard let raw, !raw.isEmpty else {
+            return (nil, nil, nil)
+        }
+        var result: (value: Double?, unit: String?, rawText: String?) = (nil, nil, nil)
+        raw.enumerateLines { line, stop in
+            let trimmed = line.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmed.isEmpty else { return }
+            let fields = trimmed.split(
+                separator: "\t",
+                omittingEmptySubsequences: false
+            )
+            guard fields.count >= 3 else { return }
+            let first = fields[0].trimmingCharacters(in: .whitespaces)
+            let second = fields[1].trimmingCharacters(in: .whitespaces)
+            if first.caseInsensitiveCompare("Name") == .orderedSame
+                && second.caseInsensitiveCompare("on") == .orderedSame {
+                return
+            }
+            let rawSetpoint = fields[2].trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !rawSetpoint.isEmpty else {
+                stop = true
+                return
+            }
+            let parts = rawSetpoint.split(maxSplits: 1, omittingEmptySubsequences: true) {
+                $0.isWhitespace
+            }
+            var parsedValue: Double?
+            var parsedUnit: String?
+            if let numericToken = parts.first,
+               let parsed = parseEngineeringDouble(String(numericToken)),
+               parsed.isFinite {
+                parsedValue = parsed
+                if parts.count > 1 {
+                    parsedUnit = String(parts[1])
+                }
+            }
+            result = (parsedValue, parsedUnit, rawSetpoint)
+            stop = true
+        }
+        return result
+    }
+}

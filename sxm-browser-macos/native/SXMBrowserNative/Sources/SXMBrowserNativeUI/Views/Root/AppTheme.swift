@@ -4,133 +4,582 @@ import SXMBrowserCore
 import SwiftUI
 
 enum AppTheme {
+    // MARK: - Dynamic Appearance Variants
+
+    private enum AppearanceVariant {
+        case light
+        case dark
+        case highContrastLight
+        case highContrastDark
+
+        private static let primaryNames: [NSAppearance.Name] = [
+            .aqua,
+            .darkAqua,
+            .accessibilityHighContrastAqua,
+            .accessibilityHighContrastDarkAqua,
+        ]
+
+        private static let vibrantNames: [NSAppearance.Name] = [
+            .vibrantLight,
+            .vibrantDark,
+            .accessibilityHighContrastVibrantLight,
+            .accessibilityHighContrastVibrantDark,
+        ]
+
+        init(appearance: NSAppearance) {
+            if let matched = appearance.bestMatch(from: Self.primaryNames) {
+                switch matched {
+                case .darkAqua:
+                    self = .dark
+                case .accessibilityHighContrastAqua:
+                    self = .highContrastLight
+                case .accessibilityHighContrastDarkAqua:
+                    self = .highContrastDark
+                default:
+                    self = .light
+                }
+                return
+            }
+            switch appearance.bestMatch(from: Self.vibrantNames) {
+            case .vibrantDark:
+                self = .dark
+            case .accessibilityHighContrastVibrantLight:
+                self = .highContrastLight
+            case .accessibilityHighContrastVibrantDark:
+                self = .highContrastDark
+            default:
+                self = .light
+            }
+        }
+    }
+
+    // MARK: - Dynamic NSColor Tokens (Pure Swift, No Asset Catalog)
+
+    enum NS {
+        private static func srgb(_ hex: UInt32, alpha: CGFloat = 1.0) -> NSColor {
+            NSColor(
+                srgbRed: CGFloat((hex >> 16) & 0xFF) / 255.0,
+                green: CGFloat((hex >> 8) & 0xFF) / 255.0,
+                blue: CGFloat(hex & 0xFF) / 255.0,
+                alpha: alpha
+            )
+        }
+
+        private static func dynamic(
+            light: UInt32,
+            dark: UInt32,
+            highContrastLight: UInt32? = nil,
+            highContrastDark: UInt32? = nil,
+            lightAlpha: CGFloat = 1.0,
+            darkAlpha: CGFloat = 1.0,
+            highContrastLightAlpha: CGFloat? = nil,
+            highContrastDarkAlpha: CGFloat? = nil
+        ) -> NSColor {
+            NSColor(name: nil) { appearance in
+                switch AppearanceVariant(appearance: appearance) {
+                case .light:
+                    srgb(light, alpha: lightAlpha)
+                case .dark:
+                    srgb(dark, alpha: darkAlpha)
+                case .highContrastLight:
+                    srgb(
+                        highContrastLight ?? light,
+                        alpha: highContrastLightAlpha ?? lightAlpha
+                    )
+                case .highContrastDark:
+                    srgb(
+                        highContrastDark ?? dark,
+                        alpha: highContrastDarkAlpha ?? darkAlpha
+                    )
+                }
+            }
+        }
+
+        private static func dynamicProvider(
+            _ resolver: @escaping @Sendable (NSAppearance, AppearanceVariant) -> NSColor
+        ) -> NSColor {
+            NSColor(name: nil) { appearance in
+                resolver(appearance, AppearanceVariant(appearance: appearance))
+            }
+        }
+
+        // Surfaces
+        static let bgStage = dynamic(light: 0xE9E9EA, dark: 0x161617)
+        static let bgCard = dynamic(light: 0xFFFFFF, dark: 0x222224)
+        static let bgRaised = dynamic(light: 0xF6F6F7, dark: 0x1C1C1E)
+        static let bgSelected = dynamicProvider { appearance, variant in
+            var accent: NSColor?
+            appearance.performAsCurrentDrawingAppearance {
+                accent = NSColor.controlAccentColor.usingColorSpace(.sRGB)
+            }
+            let resolvedAccent = accent ?? srgb(
+                variant == .dark || variant == .highContrastDark ? 0x0A84FF : 0x007AFF
+            )
+            let card: NSColor
+            let fraction: CGFloat
+            switch variant {
+            case .light:
+                card = srgb(0xFFFFFF)
+                fraction = Opacity.selectedLight
+            case .highContrastLight:
+                card = srgb(0xFFFFFF)
+                fraction = Opacity.selectedLightHighContrast
+            case .dark:
+                card = srgb(0x222224)
+                fraction = Opacity.selectedDark
+            case .highContrastDark:
+                card = srgb(0x222224)
+                fraction = Opacity.selectedDarkHighContrast
+            }
+            return card.blended(withFraction: fraction, of: resolvedAccent)
+                ?? resolvedAccent.withAlphaComponent(fraction)
+        }
+        static let subtleFill = dynamic(
+            light: 0x000000,
+            dark: 0xFFFFFF,
+            lightAlpha: 0.055,
+            darkAlpha: 0.075,
+            highContrastLightAlpha: 0.10,
+            highContrastDarkAlpha: 0.14
+        )
+
+        // Borders
+        static let borderSubtle = dynamic(
+            light: 0xD9D9DC,
+            dark: 0x3A3A3D,
+            highContrastLight: 0x8E8E93,
+            highContrastDark: 0x6C6C70
+        )
+        static let borderStrong = dynamic(
+            light: 0x8E8E93,
+            dark: 0x6C6C70,
+            highContrastLight: 0x48484A,
+            highContrastDark: 0xAEAEB2
+        )
+
+        // Text
+        static let textPrimary = dynamic(
+            light: 0x1D1D1F,
+            dark: 0xECECEE,
+            highContrastLight: 0x000000,
+            highContrastDark: 0xFFFFFF
+        )
+        static let textSecondary = dynamic(
+            light: 0x55585E,
+            dark: 0xA8ABB1,
+            highContrastLight: 0x3A3C40,
+            highContrastDark: 0xC7C9CE
+        )
+        static let textTertiary = dynamic(
+            light: 0x6E7178,
+            dark: 0x8A8D93,
+            highContrastLight: 0x4E5157,
+            highContrastDark: 0xA8ABB1
+        )
+
+        // Semantic Status
+        static let statusOk = dynamic(
+            light: 0x1E7B34,
+            dark: 0x4CD07D,
+            highContrastLight: 0x145E26,
+            highContrastDark: 0x6CE097
+        )
+        static let statusOkBackground = dynamic(
+            light: 0xF3FAF5,
+            dark: 0x4CD07D,
+            highContrastLight: 0xEAF6ED,
+            highContrastDark: 0x4CD07D,
+            lightAlpha: 1.0,
+            darkAlpha: Opacity.statusTintDark,
+            highContrastLightAlpha: 1.0,
+            highContrastDarkAlpha: Opacity.statusTintDarkHighContrast
+        )
+        static let statusWarn = dynamic(
+            light: 0x9A5B00,
+            dark: 0xFFB340,
+            highContrastLight: 0x7A4600,
+            highContrastDark: 0xFFC466
+        )
+        static let statusWarnBackground = dynamic(
+            light: 0xFCF8F0,
+            dark: 0xFFB340,
+            highContrastLight: 0xF9F2E2,
+            highContrastDark: 0xFFB340,
+            lightAlpha: 1.0,
+            darkAlpha: Opacity.statusTintDark,
+            highContrastLightAlpha: 1.0,
+            highContrastDarkAlpha: Opacity.statusTintDarkHighContrast
+        )
+        static let statusError = dynamic(
+            light: 0xB3261E,
+            dark: 0xFF6B60,
+            highContrastLight: 0x8F1B14,
+            highContrastDark: 0xFF877E
+        )
+        static let statusErrorBackground = dynamic(
+            light: 0xFDF2F2,
+            dark: 0xFF6B60,
+            highContrastLight: 0xFBE7E7,
+            highContrastDark: 0xFF6B60,
+            lightAlpha: 1.0,
+            darkAlpha: Opacity.statusErrorTintDark,
+            highContrastLightAlpha: 1.0,
+            highContrastDarkAlpha: Opacity.statusErrorTintDarkHighContrast
+        )
+        static let statusInfo = dynamic(
+            light: 0x0B63C5,
+            dark: 0x5AA9FF,
+            highContrastLight: 0x074B99,
+            highContrastDark: 0x7DC0FF
+        )
+        static let statusInfoBackground = dynamic(
+            light: 0xF0F6FD,
+            dark: 0x5AA9FF,
+            highContrastLight: 0xE5F0FC,
+            highContrastDark: 0x5AA9FF,
+            lightAlpha: 1.0,
+            darkAlpha: Opacity.statusTintDark,
+            highContrastLightAlpha: 1.0,
+            highContrastDarkAlpha: Opacity.statusTintDarkHighContrast
+        )
+
+        // Plot / Histogram / Missing Data Checkerboard
+        static let plotCanvasBackground = dynamic(
+            light: 0xFFFFFF,
+            dark: 0x18181A,
+            highContrastLight: 0xFFFFFF,
+            highContrastDark: 0x141416
+        )
+        static let plotBorder = borderStrong
+        static let plotMajorGrid = dynamic(
+            light: 0x000000,
+            dark: 0xFFFFFF,
+            lightAlpha: 0.08,
+            darkAlpha: 0.09,
+            highContrastLightAlpha: 0.18,
+            highContrastDarkAlpha: 0.20
+        )
+        static let plotZeroLine = dynamic(
+            light: 0x000000,
+            dark: 0xFFFFFF,
+            lightAlpha: 0.24,
+            darkAlpha: 0.28,
+            highContrastLightAlpha: 0.45,
+            highContrastDarkAlpha: 0.48
+        )
+        static let plotAxisText = textSecondary
+        static let plotBadgeBackground = dynamic(
+            light: 0xF6F6F7,
+            dark: 0x1C1C1E,
+            lightAlpha: 0.94,
+            darkAlpha: 0.92,
+            highContrastLightAlpha: 1.0,
+            highContrastDarkAlpha: 1.0
+        )
+        static let histogramBarFill = dynamic(
+            light: 0xC99A2E,
+            dark: 0xE0B857,
+            highContrastLight: 0xA6780E,
+            highContrastDark: 0xF5CE6B,
+            lightAlpha: 0.76,
+            darkAlpha: 0.78,
+            highContrastLightAlpha: 0.86,
+            highContrastDarkAlpha: 0.88
+        )
+        static let histogramBarStroke = dynamic(
+            light: 0x8F680C,
+            dark: 0xFCD166,
+            highContrastLight: 0x6B4D00,
+            highContrastDark: 0xFFE08A
+        )
+        static let histogramClipOverlay = dynamic(
+            light: 0x000000,
+            dark: 0x000000,
+            lightAlpha: 0.10,
+            darkAlpha: 0.40,
+            highContrastLightAlpha: 0.20,
+            highContrastDarkAlpha: 0.55
+        )
+        static let histogramHandleStroke = dynamic(
+            light: 0x0B63C5,
+            dark: 0x5AA9FF,
+            highContrastLight: 0x074B99,
+            highContrastDark: 0x7DC0FF
+        )
+        static let missingDataLightTile = dynamic(
+            light: 0xF2F2F2,
+            dark: 0x242424,
+            highContrastLight: 0xFAFAFA,
+            highContrastDark: 0x2E2E2E
+        )
+        static let missingDataDarkTile = dynamic(
+            light: 0xE2E2E2,
+            dark: 0x1A1A1A,
+            highContrastLight: 0xCFCFCF,
+            highContrastDark: 0x121212
+        )
+    }
+
+    // MARK: - SwiftUI Semantic Color Tokens
+
+    static let bgStage = Color(nsColor: NS.bgStage)
+    static let bgCard = Color(nsColor: NS.bgCard)
+    static let bgRaised = Color(nsColor: NS.bgRaised)
+    static let bgSelected = Color(nsColor: NS.bgSelected)
+
+    static let borderSubtle = Color(nsColor: NS.borderSubtle)
+    static let borderStrong = Color(nsColor: NS.borderStrong)
+
+    static let textPrimary = Color(nsColor: NS.textPrimary)
+    static let textSecondary = Color(nsColor: NS.textSecondary)
+    static let textTertiary = Color(nsColor: NS.textTertiary)
+
+    static let statusOk = Color(nsColor: NS.statusOk)
+    static let statusOkBackground = Color(nsColor: NS.statusOkBackground)
+    static let statusWarn = Color(nsColor: NS.statusWarn)
+    static let statusWarnBackground = Color(nsColor: NS.statusWarnBackground)
+    static let statusError = Color(nsColor: NS.statusError)
+    static let statusErrorBackground = Color(nsColor: NS.statusErrorBackground)
+    static let statusInfo = Color(nsColor: NS.statusInfo)
+    static let statusInfoBackground = Color(nsColor: NS.statusInfoBackground)
+
+    static let plotCanvasBackground = Color(nsColor: NS.plotCanvasBackground)
+    static let plotBorder = Color(nsColor: NS.plotBorder)
+    static let plotMajorGrid = Color(nsColor: NS.plotMajorGrid)
+    static let plotZeroLine = Color(nsColor: NS.plotZeroLine)
+    static let plotAxisText = Color(nsColor: NS.plotAxisText)
+    static let plotBadgeBackground = Color(nsColor: NS.plotBadgeBackground)
+
+    static let histogramBarFill = Color(nsColor: NS.histogramBarFill)
+    static let histogramBarStroke = Color(nsColor: NS.histogramBarStroke)
+    static let histogramClipOverlay = Color(nsColor: NS.histogramClipOverlay)
+    static let histogramHandleStroke = Color(nsColor: NS.histogramHandleStroke)
+
+    static let missingDataLightTile = Color(nsColor: NS.missingDataLightTile)
+    static let missingDataDarkTile = Color(nsColor: NS.missingDataDarkTile)
+
+    // MARK: - Constrained Design Scale Tokens (§4.3)
+
+    enum Typography {
+        static let plotAxisSize: CGFloat = 10
+        static let metaSize: CGFloat = 11
+        static let secondarySize: CGFloat = 12
+        static let bodySize: CGFloat = 13
+        static let sectionSize: CGFloat = 13
+        static let emptyTitleSize: CGFloat = 15
+
+        static let plotAxis = Font.system(size: plotAxisSize, design: .monospaced)
+        static let meta = Font.system(size: metaSize)
+        static let secondary = Font.system(size: secondarySize)
+        static let body = Font.system(size: bodySize)
+        static let section = Font.system(size: sectionSize, weight: .semibold)
+        static let emptyTitle = Font.system(size: emptyTitleSize, weight: .semibold)
+    }
+
+    enum Spacing {
+        static let gridStep: CGFloat = 4
+        static let xs: CGFloat = 4
+        static let sm: CGFloat = 8
+        static let md: CGFloat = 12
+        static let lg: CGFloat = 16
+        static let xl: CGFloat = 24
+        static let xxl: CGFloat = 32
+    }
+
+    enum Radius {
+        static let badge: CGFloat = 4
+        static let control: CGFloat = 6
+        static let card: CGFloat = 10
+        static let modal: CGFloat = 14
+
+        static func shape(_ radius: CGFloat) -> RoundedRectangle {
+            RoundedRectangle(cornerRadius: radius, style: .continuous)
+        }
+    }
+
+    enum Opacity {
+        static let hoverTint: Double = 0.05
+        static let subtleTint: Double = 0.08
+        static let statusErrorTintDark: Double = 0.14
+        static let statusErrorTintDarkHighContrast: Double = 0.18
+        static let selectedLight: Double = 0.14
+        static let selectedLightHighContrast: Double = 0.20
+        static let statusTintDark: Double = 0.16
+        static let statusTintDarkHighContrast: Double = 0.20
+        static let elevatedShadow: Double = 0.18
+        static let selectedDark: Double = 0.22
+        static let selectedDarkHighContrast: Double = 0.28
+        static let borderMuted: Double = 0.35
+        static let hoverBorder: Double = 0.45
+        static let disabled: Double = 0.45
+        static let focusHalo: Double = 0.55
+        static let stalePlaceholder: Double = 0.78
+        static let emphasis: Double = 0.80
+        static let backdropScrim: Double = 0.88
+    }
+
+    // MARK: - Legacy Wrappers (Retained Until M4b View Migration)
+
     static let page = Color(nsColor: .windowBackgroundColor)
     static let sidebar = Color(nsColor: .controlBackgroundColor)
-    static let surface = Color(nsColor: .textBackgroundColor)
-    static let control = Color(nsColor: .controlColor)
-    static let toolbar = Color(nsColor: .windowBackgroundColor)
-    static let stage = Color(nsColor: .underPageBackgroundColor)
-    static let separator = Color(nsColor: .separatorColor)
-    static let subtleFill = Color(nsColor: .quaternaryLabelColor).opacity(0.16)
-    static let histogramFill = Color(red: 0.86, green: 0.70, blue: 0.32)
-    static let histogramStroke = Color(red: 0.98, green: 0.80, blue: 0.34)
-    static let histogramHandle = Color(red: 0.30, green: 0.68, blue: 0.94)
+    static let stage = bgStage
+    static let separator = borderSubtle
+    static let subtleFill = Color(nsColor: NS.subtleFill)
 
-    static func gridStage(for colorScheme: ColorScheme) -> Color {
-        colorScheme == .dark
-            ? Color(red: 0.100, green: 0.105, blue: 0.112)
-            : Color(red: 0.945, green: 0.952, blue: 0.958)
+    static func gridStage(for _: ColorScheme) -> Color { bgStage }
+    static func cardSurface(for _: ColorScheme) -> Color { bgCard }
+    static func selectedTile(for _: ColorScheme) -> Color { bgSelected }
+    static func imageWell(for _: ColorScheme) -> Color { bgRaised }
+    static func tileBorder(for _: ColorScheme) -> Color { borderSubtle }
+    static func elevatedCard(for _: ColorScheme) -> Color { bgCard }
+    static func hairlineBorder(for _: ColorScheme) -> Color { borderSubtle }
+    static func plotCanvasBackground(for _: ColorScheme) -> Color { plotCanvasBackground }
+    static func plotBorder(for _: ColorScheme) -> Color { plotBorder }
+    static func plotMajorGrid(for _: ColorScheme) -> Color { plotMajorGrid }
+    static func plotZeroLine(for _: ColorScheme) -> Color { plotZeroLine }
+    static func plotAxisText(for _: ColorScheme) -> Color { plotAxisText }
+    static func plotBadgeBackground(for _: ColorScheme) -> Color { plotBadgeBackground }
+    static func histogramBarFill(for _: ColorScheme) -> Color { histogramBarFill }
+    static func histogramBarStroke(for _: ColorScheme) -> Color { histogramBarStroke }
+    static func histogramClipOverlay(for _: ColorScheme) -> Color { histogramClipOverlay }
+    static func histogramHandleStroke(for _: ColorScheme) -> Color { histogramHandleStroke }
+    static func missingDataLightTile(for _: ColorScheme) -> Color { missingDataLightTile }
+    static func missingDataDarkTile(for _: ColorScheme) -> Color { missingDataDarkTile }
+
+    // MARK: - Appearance Resolution & WCAG 2.1 Helpers
+
+    static func appearanceName(
+        for colorScheme: ColorScheme,
+        contrast: ColorSchemeContrast
+    ) -> NSAppearance.Name {
+        switch (colorScheme, contrast) {
+        case (.dark, .increased):
+            .accessibilityHighContrastDarkAqua
+        case (.dark, _):
+            .darkAqua
+        case (.light, .increased):
+            .accessibilityHighContrastAqua
+        case (.light, _):
+            .aqua
+        @unknown default:
+            .aqua
+        }
     }
 
-    static func cardSurface(for colorScheme: ColorScheme) -> Color {
-        colorScheme == .dark
-            ? Color(red: 0.155, green: 0.162, blue: 0.172)
-            : Color(red: 0.985, green: 0.987, blue: 0.990)
+    static func resolvedColor(
+        _ dynamicColor: NSColor,
+        colorScheme: ColorScheme,
+        contrast: ColorSchemeContrast = .standard
+    ) -> Color {
+        let name = appearanceName(for: colorScheme, contrast: contrast)
+        if let appearance = NSAppearance(appearanceNamed: name, bundle: nil) {
+            var resolved = dynamicColor
+            appearance.performAsCurrentDrawingAppearance {
+                if let srgb = dynamicColor.usingColorSpace(.sRGB) {
+                    resolved = srgb
+                }
+            }
+            return Color(nsColor: resolved)
+        }
+        return Color(nsColor: dynamicColor)
     }
 
-    static func selectedTile(for colorScheme: ColorScheme) -> Color {
-        colorScheme == .dark
-            ? Color(red: 0.122, green: 0.205, blue: 0.335)
-            : Color(red: 0.905, green: 0.940, blue: 0.990)
+    static func sRGBComponents(
+        of color: NSColor,
+        appearance: NSAppearance? = nil
+    ) -> (red: Double, green: Double, blue: Double, alpha: Double)? {
+        var resolved: NSColor?
+        if let appearance {
+            appearance.performAsCurrentDrawingAppearance {
+                resolved = color.usingColorSpace(.sRGB)
+            }
+        } else {
+            resolved = color.usingColorSpace(.sRGB)
+        }
+        guard let srgb = resolved else { return nil }
+        return (
+            Double(srgb.redComponent),
+            Double(srgb.greenComponent),
+            Double(srgb.blueComponent),
+            Double(srgb.alphaComponent)
+        )
     }
 
-    static func imageWell(for colorScheme: ColorScheme) -> Color {
-        colorScheme == .dark
-            ? Color(red: 0.090, green: 0.096, blue: 0.104)
-            : Color(red: 0.928, green: 0.936, blue: 0.944)
+    static func composite(
+        _ foreground: NSColor,
+        over background: NSColor,
+        appearance: NSAppearance? = nil
+    ) -> (red: Double, green: Double, blue: Double)? {
+        guard let fg = sRGBComponents(of: foreground, appearance: appearance),
+              let bg = sRGBComponents(of: background, appearance: appearance) else {
+            return nil
+        }
+        let alpha = min(max(fg.alpha, 0), 1)
+        return (
+            fg.red * alpha + bg.red * (1 - alpha),
+            fg.green * alpha + bg.green * (1 - alpha),
+            fg.blue * alpha + bg.blue * (1 - alpha)
+        )
     }
 
-    static func tileBorder(for colorScheme: ColorScheme) -> Color {
-        colorScheme == .dark
-            ? Color.white.opacity(0.11)
-            : Color.black.opacity(0.08)
+    static func relativeLuminance(
+        of color: NSColor,
+        appearance: NSAppearance? = nil
+    ) -> Double? {
+        guard let c = sRGBComponents(of: color, appearance: appearance) else {
+            return nil
+        }
+        return SpectrumRGBColor.relativeLuminance(
+            red: c.red,
+            green: c.green,
+            blue: c.blue
+        )
     }
 
-    static func elevatedCard(for colorScheme: ColorScheme) -> Color {
-        colorScheme == .dark
-            ? Color(.sRGB, red: 0.145, green: 0.152, blue: 0.165, opacity: 1)
-            : Color(.sRGB, red: 0.992, green: 0.994, blue: 0.997, opacity: 1)
+    static func contrastRatio(
+        foreground: NSColor,
+        over background: NSColor,
+        under backdrop: NSColor? = nil,
+        appearance: NSAppearance? = nil
+    ) -> Double? {
+        let resolvedBackground: (red: Double, green: Double, blue: Double)
+        if let backdrop {
+            guard let blended = composite(background, over: backdrop, appearance: appearance) else {
+                return nil
+            }
+            resolvedBackground = blended
+        } else {
+            guard let bg = sRGBComponents(of: background, appearance: appearance) else {
+                return nil
+            }
+            resolvedBackground = (bg.red, bg.green, bg.blue)
+        }
+
+        let opaqueBackground = NSColor(
+            srgbRed: resolvedBackground.red,
+            green: resolvedBackground.green,
+            blue: resolvedBackground.blue,
+            alpha: 1.0
+        )
+        guard let resolvedForeground = composite(
+            foreground,
+            over: opaqueBackground,
+            appearance: appearance
+        ) else {
+            return nil
+        }
+
+        return SpectrumRGBColor.contrastRatio(
+            red1: resolvedForeground.red,
+            green1: resolvedForeground.green,
+            blue1: resolvedForeground.blue,
+            red2: resolvedBackground.red,
+            green2: resolvedBackground.green,
+            blue2: resolvedBackground.blue
+        )
     }
 
-    static func hairlineBorder(for colorScheme: ColorScheme) -> Color {
-        colorScheme == .dark
-            ? Color.white.opacity(0.10)
-            : Color.black.opacity(0.09)
-    }
-
-    static let focusRing = Color.accentColor.opacity(0.65)
-
-    static func plotCanvasBackground(for colorScheme: ColorScheme) -> Color {
-        colorScheme == .dark
-            ? Color(.sRGB, red: 0.086, green: 0.094, blue: 0.108, opacity: 1)
-            : Color(.sRGB, red: 0.992, green: 0.994, blue: 0.997, opacity: 1)
-    }
-
-    static func plotBorder(for colorScheme: ColorScheme) -> Color {
-        colorScheme == .dark
-            ? Color.white.opacity(0.24)
-            : Color.black.opacity(0.28)
-    }
-
-    static func plotMajorGrid(for colorScheme: ColorScheme) -> Color {
-        colorScheme == .dark
-            ? Color.white.opacity(0.09)
-            : Color.black.opacity(0.08)
-    }
-
-    static func plotZeroLine(for colorScheme: ColorScheme) -> Color {
-        colorScheme == .dark
-            ? Color.white.opacity(0.26)
-            : Color.black.opacity(0.22)
-    }
-
-    static func plotAxisText(for colorScheme: ColorScheme) -> Color {
-        colorScheme == .dark
-            ? Color.white.opacity(0.76)
-            : Color.black.opacity(0.72)
-    }
-
-    static func plotBadgeBackground(for colorScheme: ColorScheme) -> Color {
-        colorScheme == .dark
-            ? Color(.sRGB, red: 0.125, green: 0.135, blue: 0.152, opacity: 0.88)
-            : Color(.sRGB, red: 0.975, green: 0.980, blue: 0.988, opacity: 0.90)
-    }
-
-    static func histogramBarFill(for colorScheme: ColorScheme) -> Color {
-        colorScheme == .dark
-            ? Color(red: 0.88, green: 0.72, blue: 0.34).opacity(0.78)
-            : Color(red: 0.84, green: 0.66, blue: 0.25).opacity(0.76)
-    }
-
-    static func histogramBarStroke(for colorScheme: ColorScheme) -> Color {
-        colorScheme == .dark
-            ? Color(red: 0.99, green: 0.82, blue: 0.40)
-            : Color(red: 0.72, green: 0.54, blue: 0.14)
-    }
-
-    static func histogramClipOverlay(for colorScheme: ColorScheme) -> Color {
-        colorScheme == .dark
-            ? Color.black.opacity(0.36)
-            : Color.black.opacity(0.09)
-    }
-
-    static func histogramHandleStroke(for colorScheme: ColorScheme) -> Color {
-        colorScheme == .dark
-            ? Color(red: 0.36, green: 0.75, blue: 0.98)
-            : Color(red: 0.14, green: 0.52, blue: 0.84)
-    }
-
-    static func missingDataLightTile(for colorScheme: ColorScheme) -> Color {
-        colorScheme == .dark
-            ? Color(.sRGB, red: 0.135, green: 0.142, blue: 0.156, opacity: 1)
-            : Color(.sRGB, red: 0.945, green: 0.950, blue: 0.958, opacity: 1)
-    }
-
-    static func missingDataDarkTile(for colorScheme: ColorScheme) -> Color {
-        colorScheme == .dark
-            ? Color(.sRGB, red: 0.105, green: 0.112, blue: 0.124, opacity: 1)
-            : Color(.sRGB, red: 0.895, green: 0.904, blue: 0.916, opacity: 1)
-    }
+    // MARK: - Formatting Helpers
 
     private static let siPrefixes: [(scale: Double, symbol: String)] = [
         (1e9, "G"),
@@ -149,19 +598,11 @@ enum AppTheme {
         unit: String,
         maxFractionDigits: Int = 2
     ) -> String {
-        guard value.isFinite else { return "—" }
-        let suffix = unit.isEmpty ? "" : " \(unit)"
-        if value == 0 || abs(value) < 1e-18 {
-            return "0\(suffix)"
-        }
-        let absValue = abs(value)
-        if let prefix = siPrefixes.first(where: { absValue >= $0.scale * 0.9995 }) {
-            let scaled = value / prefix.scale
-            let number = formatScalar(scaled, maxFractionDigits: maxFractionDigits)
-            let prefixedUnit = "\(prefix.symbol)\(unit)"
-            return prefixedUnit.isEmpty ? number : "\(number) \(prefixedUnit)"
-        }
-        return "\(String(format: "%.2e", value))\(suffix)"
+        SXMCardSummary.formattedSI(
+            value,
+            unit: unit,
+            maxFractionDigits: maxFractionDigits
+        )
     }
 
     static func formattedScanFootprint(_ range: InspectorCoordinatePair?) -> String? {
@@ -250,12 +691,22 @@ enum AppTheme {
 struct MissingDataBackdrop: View {
     var tileSize: CGFloat = 8
     @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.colorSchemeContrast) private var colorSchemeContrast
 
     var body: some View {
+        let light = AppTheme.resolvedColor(
+            AppTheme.NS.missingDataLightTile,
+            colorScheme: colorScheme,
+            contrast: colorSchemeContrast
+        )
+        let dark = AppTheme.resolvedColor(
+            AppTheme.NS.missingDataDarkTile,
+            colorScheme: colorScheme,
+            contrast: colorSchemeContrast
+        )
+
         Canvas { context, size in
             let step = max(4, tileSize)
-            let light = AppTheme.missingDataLightTile(for: colorScheme)
-            let dark = AppTheme.missingDataDarkTile(for: colorScheme)
             context.fill(Path(CGRect(origin: .zero, size: size)), with: .color(light))
 
             let columns = Int(ceil(size.width / step))
@@ -277,38 +728,6 @@ struct MissingDataBackdrop: View {
         }
         .accessibilityHidden(true)
     }
-}
-
-func compact(_ value: Double) -> String {
-    if value == 0 { return "0" }
-    let absValue = abs(value)
-
-    let prefixes: [(Double, String)] = [
-        (1e9, "G"),
-        (1e6, "M"),
-        (1e3, "k"),
-        (1.0, ""),
-        (1e-3, "m"),
-        (1e-6, "u"),
-        (1e-9, "n"),
-        (1e-12, "p"),
-    ]
-
-    if let prefix = prefixes.first(where: { absValue >= $0.0 }) {
-        let scaled = value / prefix.0
-        let magnitude = abs(scaled)
-        let format: String
-        if magnitude >= 100 {
-            format = "%.0f%@"
-        } else if magnitude >= 10 {
-            format = "%.2g%@"
-        } else {
-            format = "%.3g%@"
-        }
-        return String(format: format, scaled, prefix.1)
-    }
-
-    return String(format: "%.3e", value)
 }
 
 private struct CursorModifier: ViewModifier {

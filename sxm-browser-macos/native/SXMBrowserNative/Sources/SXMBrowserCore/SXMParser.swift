@@ -1,3 +1,4 @@
+import Darwin
 import Foundation
 
 public enum SXMParserError: LocalizedError, Equatable, Sendable {
@@ -67,6 +68,8 @@ public final class SXMParser: Sendable {
     public static let maximumPixelDimension = 16_384
     public static let maximumPixelCount = 64 * 1024 * 1024
     private static let bytesPerSample = 4
+    private static let headerChunkByteCount = 64 * 1024
+    private static let matrixReadBufferByteCount = 256 * 1024
 
     public init() {}
 
@@ -79,7 +82,7 @@ public final class SXMParser: Sendable {
         )
         let sxmURLs = urls
             .filter { $0.pathExtension.lowercased() == "sxm" }
-            .sorted(by: scanURLOrderedBefore)
+            .sorted(by: SXMScanPathOrdering.orderedBefore)
 
         var output: [SXMMetadata] = []
         var issues: [ScanIssue] = []
@@ -104,7 +107,9 @@ public final class SXMParser: Sendable {
 
     public func loadMetadata(_ url: URL) throws -> SXMMetadata {
         try Task.checkCancellation()
-        let headerRead = try readHeader(url)
+        let fd = try openReadOnlyDescriptor(url)
+        defer { Darwin.close(fd) }
+        let headerRead = try readHeader(fd: fd, url: url)
         try Task.checkCancellation()
         return try metadata(
             from: url,
@@ -116,9 +121,44 @@ public final class SXMParser: Sendable {
         )
     }
 
+    public func validateCompleteness(_ url: URL) throws {
+        try Task.checkCancellation()
+        let fd = try openReadOnlyDescriptor(url)
+        defer { Darwin.close(fd) }
+
+        let headerRead = try readHeader(fd: fd, url: url)
+        try Task.checkCancellation()
+        let specs = try parseDataInfo(
+            headerRead.header["DATA_INFO"] ?? "",
+            cancellation: .task
+        )
+        let pixels = try parsePixels(headerRead.header["SCAN_PIXELS"], url: url)
+        guard !specs.isEmpty else { throw SXMParserError.missingChannels(url) }
+        var channelNames: Set<String> = []
+        for spec in specs where !channelNames.insert(spec.name).inserted {
+            throw SXMParserError.duplicateChannel(url, name: spec.name)
+        }
+        try Task.checkCancellation()
+        _ = try storageEncoding(headerRead.header["SCANIT_TYPE"], url: url)
+        let layout = try matrixLayout(
+            url: url,
+            width: pixels.width,
+            height: pixels.height,
+            specs: specs
+        )
+        try validateFileLength(
+            fd: fd,
+            url: url,
+            payloadOffset: headerRead.bodyOffset,
+            layout: layout
+        )
+    }
+
     public func loadFullFile(_ metadata: SXMMetadata) throws -> SXMFullFile {
         try Task.checkCancellation()
-        let headerRead = try readHeader(metadata.path)
+        let fd = try openReadOnlyDescriptor(metadata.path)
+        defer { Darwin.close(fd) }
+        let headerRead = try readHeader(fd: fd, url: metadata.path)
         try Task.checkCancellation()
         let specs = try parseDataInfo(
             headerRead.header["DATA_INFO"] ?? "",
@@ -136,6 +176,7 @@ public final class SXMParser: Sendable {
         )
         try Task.checkCancellation()
         let matrices = try readMatrices(
+            fd: fd,
             url: metadata.path,
             offset: headerRead.bodyOffset,
             width: currentMetadata.pixels.width,
@@ -173,7 +214,9 @@ public final class SXMParser: Sendable {
         key: MatrixKey
     ) throws -> Matrix {
         try Task.checkCancellation()
-        let headerRead = try readHeader(metadata.path)
+        let fd = try openReadOnlyDescriptor(metadata.path)
+        defer { Darwin.close(fd) }
+        let headerRead = try readHeader(fd: fd, url: metadata.path)
         try Task.checkCancellation()
         let specs = try parseDataInfo(
             headerRead.header["DATA_INFO"] ?? "",
@@ -204,6 +247,7 @@ public final class SXMParser: Sendable {
         }
         try Task.checkCancellation()
         return try readMatrix(
+            fd: fd,
             url: metadata.path,
             payloadOffset: headerRead.bodyOffset,
             layout: layout,
@@ -253,23 +297,65 @@ public final class SXMParser: Sendable {
         )
     }
 
-    private func readHeader(_ url: URL) throws -> (text: String, header: [String: String], bodyOffset: UInt64) {
-        try Task.checkCancellation()
-        guard let handle = try? FileHandle(forReadingFrom: url) else {
+    private func openReadOnlyDescriptor(_ url: URL) throws -> Int32 {
+        let fd = url.withUnsafeFileSystemRepresentation { pathPtr -> Int32 in
+            guard let pathPtr else { return -1 }
+            return Darwin.open(pathPtr, O_RDONLY)
+        }
+        guard fd >= 0 else {
             throw SXMParserError.cannotOpen(url)
         }
-        defer { try? handle.close() }
+        return fd
+    }
 
+    private func preadChunk(
+        fd: Int32,
+        into buffer: UnsafeMutableRawPointer,
+        count: Int,
+        offset: off_t
+    ) throws -> Int {
+        while true {
+            let bytesRead = Darwin.pread(fd, buffer, count, offset)
+            if bytesRead < 0 {
+                if errno == EINTR { continue }
+                throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno))
+            }
+            return bytesRead
+        }
+    }
+
+    private func readHeader(
+        fd: Int32,
+        url: URL
+    ) throws -> (text: String, header: [String: String], bodyOffset: UInt64) {
+        try Task.checkCancellation()
         var buffer = Data()
+        var chunkBuffer = [UInt8](repeating: 0, count: Self.headerChunkByteCount)
         var totalOffset: UInt64 = 0
         while true {
             try Task.checkCancellation()
-            let chunk = try handle.read(upToCount: 64 * 1024) ?? Data()
-            if chunk.isEmpty { break }
-            buffer.append(chunk)
-            if let range = buffer.range(of: dataMarker) {
+            let readCount = try chunkBuffer.withUnsafeMutableBytes { rawBuf -> Int in
+                guard let base = rawBuf.baseAddress else { return 0 }
+                return try preadChunk(
+                    fd: fd,
+                    into: base,
+                    count: rawBuf.count,
+                    offset: off_t(totalOffset)
+                )
+            }
+            if readCount == 0 { break }
+            let previousCount = buffer.count
+            chunkBuffer.withUnsafeBytes { rawBuf in
+                if let base = rawBuf.baseAddress?.assumingMemoryBound(to: UInt8.self) {
+                    buffer.append(base, count: readCount)
+                }
+            }
+            let searchStart = max(0, previousCount - (dataMarker.count - 1))
+            if let range = buffer.range(of: dataMarker, in: searchStart..<buffer.count) {
                 let headerData = buffer.subdata(in: 0..<range.lowerBound)
-                let text = String(data: headerData, encoding: .isoLatin1) ?? String(decoding: headerData, as: UTF8.self)
+                let text = String(data: headerData, encoding: .utf8)
+                    ?? String(data: headerData, encoding: .isoLatin1)
+                    ?? String(decoding: headerData, as: UTF8.self)
                 try Task.checkCancellation()
                 return (
                     text,
@@ -277,7 +363,7 @@ public final class SXMParser: Sendable {
                     UInt64(range.upperBound)
                 )
             }
-            totalOffset += UInt64(chunk.count)
+            totalOffset += UInt64(readCount)
             if totalOffset > 16 * 1024 * 1024 {
                 break
             }
@@ -286,6 +372,7 @@ public final class SXMParser: Sendable {
     }
 
     private func readMatrices(
+        fd: Int32,
         url: URL,
         offset: UInt64,
         width: Int,
@@ -295,46 +382,53 @@ public final class SXMParser: Sendable {
         encoding: SXMStorageEncoding
     ) throws -> [MatrixKey: Matrix] {
         try Task.checkCancellation()
-        guard let handle = try? FileHandle(forReadingFrom: url) else {
-            throw SXMParserError.cannotOpen(url)
-        }
-        defer { try? handle.close() }
-
         let layout = try matrixLayout(
             url: url,
             width: width,
             height: height,
             specs: specs
         )
-        try validateFileLength(handle, url: url, payloadOffset: offset, layout: layout)
-        try handle.seek(toOffset: offset)
+        try validateFileLength(fd: fd, url: url, payloadOffset: offset, layout: layout)
 
         var matrices: [MatrixKey: Matrix] = [:]
+        matrices.reserveCapacity(layout.matrixCount)
+        var reusableBuffer = [UInt8](
+            repeating: 0,
+            count: chunkBufferByteCount(forMatrixByteCount: layout.byteCount)
+        )
         var consumedPayloadBytes = 0
 
         for spec in specs {
             for direction in spec.directions {
                 try Task.checkCancellation()
-                let chunk = try readExactly(handle, count: layout.byteCount)
-                if chunk.count < layout.byteCount {
-                    throw SXMParserError.shortData(
+                let (matrixOffset, offsetOverflow) = offset.addingReportingOverflow(
+                    UInt64(consumedPayloadBytes)
+                )
+                guard !offsetOverflow else {
+                    throw SXMParserError.dataSizeOverflow(
                         url,
-                        expectedBytes: UInt64(layout.expectedPayloadBytes),
-                        availableBytes: UInt64(consumedPayloadBytes + chunk.count)
+                        pixelCount: layout.itemCount,
+                        matrixCount: layout.matrixCount
                     )
                 }
-                consumedPayloadBytes += chunk.count
-                let values = try decodeValues(
-                    chunk,
-                    itemCount: layout.itemCount,
-                    width: layout.width,
-                    height: layout.height,
+                let values = try readAndDecodeMatrix(
+                    fd: fd,
+                    url: url,
+                    matrixOffset: matrixOffset,
+                    matrixBytesBefore: consumedPayloadBytes,
+                    layout: layout,
                     direction: direction,
                     scanDir: scanDir,
-                    encoding: encoding
+                    encoding: encoding,
+                    reusableBuffer: &reusableBuffer
                 )
+                consumedPayloadBytes += layout.byteCount
                 try Task.checkCancellation()
-                matrices[MatrixKey(channel: spec.name, direction: direction)] = Matrix(width: width, height: height, values: values)
+                matrices[MatrixKey(channel: spec.name, direction: direction)] = Matrix(
+                    width: width,
+                    height: height,
+                    values: values
+                )
             }
         }
         return matrices
@@ -425,13 +519,17 @@ public final class SXMParser: Sendable {
     }
 
     private func validateFileLength(
-        _ handle: FileHandle,
+        fd: Int32,
         url: URL,
         payloadOffset: UInt64,
         layout: MatrixLayout
     ) throws {
         try Task.checkCancellation()
-        let fileLength = try handle.seekToEnd()
+        var statInfo = stat()
+        guard Darwin.fstat(fd, &statInfo) == 0, statInfo.st_size >= 0 else {
+            throw SXMParserError.cannotOpen(url)
+        }
+        let fileLength = UInt64(statInfo.st_size)
         let availablePayloadBytes = fileLength >= payloadOffset
             ? fileLength - payloadOffset
             : 0
@@ -445,7 +543,12 @@ public final class SXMParser: Sendable {
         }
     }
 
+    private func chunkBufferByteCount(forMatrixByteCount byteCount: Int) -> Int {
+        max(Self.bytesPerSample, min(byteCount, Self.matrixReadBufferByteCount))
+    }
+
     private func readMatrix(
+        fd: Int32,
         url: URL,
         payloadOffset: UInt64,
         layout: MatrixLayout,
@@ -455,13 +558,8 @@ public final class SXMParser: Sendable {
         encoding: SXMStorageEncoding
     ) throws -> Matrix {
         try Task.checkCancellation()
-        guard let handle = try? FileHandle(forReadingFrom: url) else {
-            throw SXMParserError.cannotOpen(url)
-        }
-        defer { try? handle.close() }
-
         try validateFileLength(
-            handle,
+            fd: fd,
             url: url,
             payloadOffset: payloadOffset,
             layout: layout
@@ -485,24 +583,21 @@ public final class SXMParser: Sendable {
                 matrixCount: layout.matrixCount
             )
         }
-        try handle.seek(toOffset: matrixOffset)
-        let chunk = try readExactly(handle, count: layout.byteCount)
-        guard chunk.count == layout.byteCount else {
-            let matrixBytesBefore = relativeOffset
-            throw SXMParserError.shortData(
-                url,
-                expectedBytes: UInt64(layout.expectedPayloadBytes),
-                availableBytes: UInt64(matrixBytesBefore + chunk.count)
-            )
-        }
-        let values = try decodeValues(
-            chunk,
-            itemCount: layout.itemCount,
-            width: layout.width,
-            height: layout.height,
+
+        var reusableBuffer = [UInt8](
+            repeating: 0,
+            count: chunkBufferByteCount(forMatrixByteCount: layout.byteCount)
+        )
+        let values = try readAndDecodeMatrix(
+            fd: fd,
+            url: url,
+            matrixOffset: matrixOffset,
+            matrixBytesBefore: relativeOffset,
+            layout: layout,
             direction: direction,
             scanDir: scanDir,
-            encoding: encoding
+            encoding: encoding,
+            reusableBuffer: &reusableBuffer
         )
         return Matrix(
             width: layout.width,
@@ -511,76 +606,163 @@ public final class SXMParser: Sendable {
         )
     }
 
-    private func decodeValues(
-        _ chunk: Data,
-        itemCount: Int,
-        width: Int,
-        height: Int,
+    private func readAndDecodeMatrix(
+        fd: Int32,
+        url: URL,
+        matrixOffset: UInt64,
+        matrixBytesBefore: Int,
+        layout: MatrixLayout,
         direction: ScanDirection,
         scanDir: String?,
-        encoding: SXMStorageEncoding
+        encoding: SXMStorageEncoding,
+        reusableBuffer: inout [UInt8]
     ) throws -> [Float] {
-        var values = [Float](repeating: 0, count: itemCount)
-        try chunk.withUnsafeBytes { rawBuffer in
-            guard let bytes = rawBuffer.bindMemory(to: UInt8.self).baseAddress else {
-                return
-            }
-            for idx in 0..<itemCount {
-                if idx.isMultiple(of: 4_096) {
+        guard layout.itemCount > 0 else { return [] }
+        guard Int64(exactly: matrixOffset) != nil else {
+            throw SXMParserError.dataSizeOverflow(
+                url,
+                pixelCount: layout.itemCount,
+                matrixCount: layout.matrixCount
+            )
+        }
+
+        let flipHorizontally = (direction == .bwd)
+        let flipVertically = isUpwardScanDirection(scanDir)
+        let width = layout.width
+        let height = layout.height
+        let itemCount = layout.itemCount
+        let totalByteCount = layout.byteCount
+
+        var decodeError: Error?
+        let values = [Float](unsafeUninitializedCapacity: itemCount) { dstBuffer, initializedCount in
+            initializedCount = 0
+            guard let dstBase = dstBuffer.baseAddress else { return }
+
+            do {
+                var bytesReadTotal = 0
+                var carryCount = 0
+                var srcRow = 0
+                var srcCol = 0
+                var samplesSinceCancelCheck = 0
+
+                while bytesReadTotal < totalByteCount {
                     try Task.checkCancellation()
+                    let remainingBytes = totalByteCount - bytesReadTotal
+                    let freeSpace = reusableBuffer.count - carryCount
+                    let toRead = min(freeSpace, remainingBytes)
+
+                    guard let fileOffset = off_t(exactly: matrixOffset + UInt64(bytesReadTotal)) else {
+                        throw SXMParserError.dataSizeOverflow(
+                            url,
+                            pixelCount: itemCount,
+                            matrixCount: layout.matrixCount
+                        )
+                    }
+
+                    let readCount = try reusableBuffer.withUnsafeMutableBytes { rawBuf -> Int in
+                        guard let base = rawBuf.baseAddress else { return 0 }
+                        return try preadChunk(
+                            fd: fd,
+                            into: base.advanced(by: carryCount),
+                            count: toRead,
+                            offset: fileOffset
+                        )
+                    }
+                    if readCount == 0 {
+                        throw SXMParserError.shortData(
+                            url,
+                            expectedBytes: UInt64(layout.expectedPayloadBytes),
+                            availableBytes: UInt64(matrixBytesBefore + bytesReadTotal)
+                        )
+                    }
+
+                    bytesReadTotal += readCount
+                    let bufferedBytes = carryCount + readCount
+                    let completeSamples = bufferedBytes / Self.bytesPerSample
+                    let consumedBytes = completeSamples * Self.bytesPerSample
+                    let newCarry = bufferedBytes - consumedBytes
+
+                    if completeSamples > 0 {
+                        try reusableBuffer.withUnsafeBytes { rawBuf in
+                            guard let rawBase = rawBuf.baseAddress else { return }
+                            var sampleCursor = 0
+                            while sampleCursor < completeSamples {
+                                let rowRemaining = width - srcCol
+                                let runCount = min(completeSamples - sampleCursor, rowRemaining)
+                                let dstRow = flipVertically ? (height - 1 - srcRow) : srcRow
+                                let dstRowStart = dstRow * width
+
+                                var k = 0
+                                while k < runCount {
+                                    if samplesSinceCancelCheck >= 4_096 {
+                                        try Task.checkCancellation()
+                                        samplesSinceCancelCheck = 0
+                                    }
+                                    let batch = min(runCount - k, 4_096 - samplesSinceCancelCheck)
+                                    let byteStart = (sampleCursor + k) * Self.bytesPerSample
+                                    if flipHorizontally {
+                                        let dstStart = dstRowStart + (width - 1 - (srcCol + k))
+                                        switch encoding {
+                                        case .float32MSBFirst:
+                                            for j in 0..<batch {
+                                                let rawBits = rawBase.loadUnaligned(
+                                                    fromByteOffset: byteStart + j * Self.bytesPerSample,
+                                                    as: UInt32.self
+                                                )
+                                                dstBase[dstStart - j] = Float(
+                                                    bitPattern: UInt32(bigEndian: rawBits)
+                                                )
+                                            }
+                                        }
+                                    } else {
+                                        let dstStart = dstRowStart + srcCol + k
+                                        switch encoding {
+                                        case .float32MSBFirst:
+                                            for j in 0..<batch {
+                                                let rawBits = rawBase.loadUnaligned(
+                                                    fromByteOffset: byteStart + j * Self.bytesPerSample,
+                                                    as: UInt32.self
+                                                )
+                                                dstBase[dstStart + j] = Float(
+                                                    bitPattern: UInt32(bigEndian: rawBits)
+                                                )
+                                            }
+                                        }
+                                    }
+                                    k += batch
+                                    samplesSinceCancelCheck += batch
+                                }
+
+                                sampleCursor += runCount
+                                srcCol += runCount
+                                if srcCol == width {
+                                    srcCol = 0
+                                    srcRow += 1
+                                }
+                            }
+                        }
+                    }
+
+                    if newCarry > 0 {
+                        for i in 0..<newCarry {
+                            reusableBuffer[i] = reusableBuffer[consumedBytes + i]
+                        }
+                    }
+                    carryCount = newCarry
                 }
-                let byteIndex = idx * Self.bytesPerSample
-                let bits: UInt32
-                switch encoding {
-                case .float32MSBFirst:
-                    bits = (UInt32(bytes[byteIndex]) << 24)
-                        | (UInt32(bytes[byteIndex + 1]) << 16)
-                        | (UInt32(bytes[byteIndex + 2]) << 8)
-                        | UInt32(bytes[byteIndex + 3])
-                }
-                values[idx] = Float(bitPattern: bits)
+
+                try Task.checkCancellation()
+                initializedCount = itemCount
+            } catch {
+                decodeError = error
             }
         }
-        if direction == .bwd {
-            values = try flipHorizontally(
-                values: values,
-                width: width,
-                height: height
-            )
+
+        if let decodeError {
+            throw decodeError
         }
-        if isUpwardScanDirection(scanDir) {
-            values = try flipVertically(
-                values: values,
-                width: width,
-                height: height
-            )
-        }
-        try Task.checkCancellation()
         return values
     }
-
-    private func readExactly(_ handle: FileHandle, count: Int) throws -> Data {
-        var output = Data()
-        output.reserveCapacity(count)
-        while output.count < count {
-            try Task.checkCancellation()
-            let chunk = try handle.read(upToCount: count - output.count) ?? Data()
-            guard !chunk.isEmpty else { break }
-            output.append(chunk)
-        }
-        return output
-    }
-}
-
-private func scanURLOrderedBefore(_ lhs: URL, _ rhs: URL) -> Bool {
-    let filenameOrder = lhs.lastPathComponent.localizedStandardCompare(rhs.lastPathComponent)
-    if filenameOrder != .orderedSame {
-        return filenameOrder == .orderedAscending
-    }
-    return lhs.standardizedFileURL.path.compare(
-        rhs.standardizedFileURL.path,
-        options: .literal
-    ) == .orderedAscending
 }
 
 public func parseHeader(_ headerText: String) -> [String: String] {
@@ -670,8 +852,8 @@ func chooseDefaultChannel(_ channels: [SXMChannel], zControllerOn: Bool?) -> Str
     if zControllerOn == false, let freq {
         return freq
     }
-    if let height = findChannel(channels, keywords: ["z", "height", "topography"]) {
-        return height
+    if let topography = channels.first(where: { classifyChannel($0.name) == .topography })?.name {
+        return topography
     }
     if let freq {
         return freq
@@ -797,73 +979,72 @@ private func parseZControllerOn(_ value: String) -> Bool? {
     if lines.count >= 2 {
         let labels = splitDataLine(lines[0]).map { $0.lowercased() }
         let values = splitDataLine(lines[1]).map { $0.lowercased() }
-        for (idx, label) in labels.enumerated() where ["on/off", "on", "active"].contains(label) && idx < values.count {
-            let token = values[idx]
-            if ["1", "on", "true"].contains(token) { return true }
-            if ["0", "off", "false"].contains(token) { return false }
+        var hasStatusColumn = false
+        for (idx, label) in labels.enumerated()
+        where ["on/off", "on", "active"].contains(label) && idx < values.count {
+            hasStatusColumn = true
+            if let parsed = parseZControllerToken(values[idx]) {
+                return parsed
+            }
+        }
+        if hasStatusColumn {
+            return nil
         }
     }
 
-    let folded = value.lowercased()
-    if folded.contains("off") { return false }
-    if folded.contains("on") { return true }
-    for line in folded.split(whereSeparator: \.isNewline).map(String.init) {
-        if line.contains("controller status") || line.contains("status") {
-            if line.contains("off") { return false }
-            if line.contains("on") { return true }
+    for line in lines where isZControllerStatusLine(line) {
+        if let parsed = parseZControllerTokensInLine(line) {
+            return parsed
+        }
+    }
+
+    for line in lines {
+        if let parsed = parseZControllerTokensInLine(line) {
+            return parsed
         }
     }
     return nil
+}
+
+private func isZControllerStatusLine(_ line: String) -> Bool {
+    line.lowercased()
+        .split(whereSeparator: { !$0.isLetter })
+        .contains("status")
+}
+
+private func parseZControllerToken(_ token: String) -> Bool? {
+    switch token {
+    case "1", "on", "true": true
+    case "0", "off", "false": false
+    default: nil
+    }
+}
+
+private func parseZControllerTokensInLine(_ line: String) -> Bool? {
+    let candidateText: String
+    if let separatorIndex = line.firstIndex(where: { $0 == ":" || $0 == "=" }) {
+        let rhs = line[line.index(after: separatorIndex)...]
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        candidateText = rhs.isEmpty ? line : rhs
+    } else {
+        candidateText = line
+    }
+    let tokens = candidateText
+        .lowercased()
+        .split(whereSeparator: { !$0.isLetter && !$0.isNumber && $0 != "." && $0 != "-" && $0 != "+" })
+        .map { $0.trimmingCharacters(in: CharacterSet(charactersIn: ".")) }
+        .filter { !$0.isEmpty }
+    let states = tokens.compactMap(parseZControllerToken)
+    guard let first = states.first, states.allSatisfy({ $0 == first }) else {
+        return nil
+    }
+    return first
 }
 
 private func cleanSingleLine(_ value: String?) -> String? {
     guard let value else { return nil }
     let trimmed = value.trimmingCharacters(in: .whitespacesAndNewlines)
     return trimmed.isEmpty ? nil : trimmed.split(whereSeparator: \.isNewline).first.map(String.init)
-}
-
-private func findChannel(_ channels: [SXMChannel], keywords: [String]) -> String? {
-    for channel in channels {
-        let folded = channel.name.lowercased()
-        if keywords.contains(where: { folded.contains($0.lowercased()) || channel.name.contains($0) }) {
-            return channel.name
-        }
-    }
-    return nil
-}
-
-private func flipHorizontally(
-    values: [Float],
-    width: Int,
-    height: Int
-) throws -> [Float] {
-    var output = values
-    for y in 0..<height {
-        try Task.checkCancellation()
-        for x in 0..<width {
-            if x.isMultiple(of: 4_096) {
-                try Task.checkCancellation()
-            }
-            output[y * width + x] = values[y * width + (width - 1 - x)]
-        }
-    }
-    return output
-}
-
-private func flipVertically(
-    values: [Float],
-    width: Int,
-    height: Int
-) throws -> [Float] {
-    guard height > 1, width > 0 else { return values }
-    var output = [Float](repeating: 0, count: values.count)
-    for y in 0..<height {
-        try Task.checkCancellation()
-        let srcStart = (height - 1 - y) * width
-        let dstStart = y * width
-        output[dstStart..<(dstStart + width)] = values[srcStart..<(srcStart + width)]
-    }
-    return output
 }
 
 private extension Array {

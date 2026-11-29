@@ -30,12 +30,14 @@ func staleDismissalCannotClearAReplacementBanner() {
     let first = UserNotice(
         title: "First",
         message: "First failure",
-        severity: .error
+        severity: .error,
+        category: "folder"
     )
     let replacement = UserNotice(
         title: "Replacement",
         message: "New failure",
-        severity: .warning
+        severity: .warning,
+        category: "folder"
     )
 
     presentation.presentBanner(first)
@@ -44,11 +46,156 @@ func staleDismissalCannotClearAReplacementBanner() {
     let dismissedStaleBanner = presentation.dismissBanner(id: first.id)
     #expect(!dismissedStaleBanner)
     #expect(presentation.banner == replacement)
+    #expect(presentation.bannerQueue == [replacement])
     let dismissedCurrentBanner = presentation.dismissBanner(
         id: replacement.id
     )
     #expect(dismissedCurrentBanner)
     #expect(presentation.banner == nil)
+    #expect(presentation.bannerQueue.isEmpty)
+}
+
+@Test
+func noticeSeverityRanksErrorHighestAndSuccessLowest() {
+    #expect(NoticeSeverity.error > .warning)
+    #expect(NoticeSeverity.warning > .information)
+    #expect(NoticeSeverity.information > .success)
+    let sorted = [
+        NoticeSeverity.success,
+        .error,
+        .information,
+        .warning,
+    ].sorted(by: >)
+    #expect(sorted == [.error, .warning, .information, .success])
+}
+
+@Test
+func lowerSeverityBannerDoesNotOverwriteHigherSeverityAndDismissAdvancesQueue() {
+    var presentation = NoticePresentationState()
+    let error = UserNotice(
+        title: "Render failed",
+        message: "Corrupt payload",
+        severity: .error,
+        actions: [.retryRender]
+    )
+    let warning = UserNotice(
+        title: "Partial scan",
+        message: "1 file skipped",
+        severity: .warning,
+        actions: [.showScanIssues]
+    )
+    let info = UserNotice(
+        title: "Watcher paused",
+        message: "Waiting for permissions",
+        severity: .information
+    )
+    let success = UserNotice(
+        title: "Recovered",
+        message: "Metadata rebuilt",
+        severity: .success
+    )
+
+    presentation.presentBanner(warning)
+    presentation.presentBanner(success)
+    presentation.presentBanner(error)
+    presentation.presentBanner(info)
+
+    #expect(presentation.banner == error)
+    #expect(presentation.bannerQueue == [error, warning, info, success])
+
+    let dismissedError = presentation.dismissBanner(id: error.id)
+    #expect(dismissedError)
+    #expect(presentation.banner == warning)
+    #expect(presentation.bannerQueue == [warning, info, success])
+
+    let dismissedInfo = presentation.dismissBanner(id: info.id)
+    #expect(dismissedInfo)
+    #expect(presentation.banner == warning)
+    #expect(presentation.bannerQueue == [warning, success])
+
+    let dismissedWarning = presentation.dismissBanner(id: warning.id)
+    #expect(dismissedWarning)
+    #expect(presentation.banner == success)
+
+    let dismissedSuccess = presentation.dismissBanner(id: success.id)
+    #expect(dismissedSuccess)
+    #expect(presentation.banner == nil)
+    #expect(presentation.bannerQueue.isEmpty)
+}
+
+@Test
+func bannerQueueDeduplicatesByCategoryAndTitleFallback() {
+    var presentation = NoticePresentationState()
+    let oldRenderWarning = UserNotice(
+        title: "Slow render",
+        message: "First frame slow",
+        severity: .warning,
+        category: "render"
+    )
+    let metadataWarning = UserNotice(
+        title: "Metadata warning",
+        message: "Salvaged 1 entry",
+        severity: .warning
+    )
+    let escalatedRenderError = UserNotice(
+        title: "Image could not be rendered",
+        message: "Second frame failed",
+        severity: .error,
+        category: "render"
+    )
+    let updatedMetadataWarning = UserNotice(
+        title: "Metadata warning",
+        message: "Salvaged 2 entries",
+        severity: .warning
+    )
+    let distinctCategorizedWarning = UserNotice(
+        title: "Metadata warning",
+        message: "Separate category",
+        severity: .warning,
+        category: "transfer"
+    )
+
+    presentation.presentBanner(oldRenderWarning)
+    presentation.presentBanner(metadataWarning)
+    presentation.presentBanner(escalatedRenderError)
+    presentation.presentBanner(updatedMetadataWarning)
+    presentation.presentBanner(distinctCategorizedWarning)
+
+    #expect(
+        presentation.bannerQueue == [
+            escalatedRenderError,
+            updatedMetadataWarning,
+            distinctCategorizedWarning,
+        ]
+    )
+    let dismissedOldRenderWarning = presentation.dismissBanner(
+        id: oldRenderWarning.id
+    )
+    let dismissedOldMetadataWarning = presentation.dismissBanner(
+        id: metadataWarning.id
+    )
+    #expect(!dismissedOldRenderWarning)
+    #expect(!dismissedOldMetadataWarning)
+    #expect(
+        UserNotice(
+            title: "Blank category",
+            message: "Message",
+            severity: .information,
+            category: "   "
+        ).category == nil
+    )
+}
+
+@Test
+func undoLastDeletionActionHasExpectedRawValue() {
+    #expect(NoticeAction.undoLastDeletion.rawValue == "undoLastDeletion")
+    let notice = UserNotice(
+        title: "Moved to Trash",
+        message: "2 files",
+        severity: .success,
+        actions: [.undoLastDeletion]
+    )
+    #expect(notice.actions == [.undoLastDeletion])
 }
 
 @Test

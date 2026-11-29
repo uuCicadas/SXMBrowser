@@ -53,28 +53,87 @@ enum PaletteCatalogError: LocalizedError, Equatable, Sendable {
 }
 
 public struct PaletteLookup: Sendable {
+    public static let lutEntryCount = 4_096
     public let stops: [PaletteStop]
     public let isUniformUnitGrid: Bool
+    public let normalRGBA8888LUT: [UInt32]
+    public let invertedRGBA8888LUT: [UInt32]
     private let segmentCount: Int
     private let segmentScale: Double
 
     public init(stops: [PaletteStop]) {
         self.stops = stops
         let count = stops.count - 1
-        self.segmentCount = max(0, count)
-        self.segmentScale = Double(max(1, count))
+        let segmentCount = max(0, count)
+        let segmentScale = Double(max(1, count))
+        let isUniformUnitGrid: Bool
         if count >= 1, (count & (count - 1)) == 0 {
             let scale = Double(count)
-            self.isUniformUnitGrid = stops.enumerated().allSatisfy { index, stop in
+            isUniformUnitGrid = stops.enumerated().allSatisfy { index, stop in
                 stop.position == Double(index) / scale
             }
         } else {
-            self.isUniformUnitGrid = false
+            isUniformUnitGrid = false
         }
+        self.segmentCount = segmentCount
+        self.segmentScale = segmentScale
+        self.isUniformUnitGrid = isUniformUnitGrid
+
+        let maxIndex = Self.lutEntryCount - 1
+        let scale = Double(maxIndex)
+        var normal = [UInt32](repeating: 0, count: Self.lutEntryCount)
+        var inverted = [UInt32](repeating: 0, count: Self.lutEntryCount)
+        for index in 0..<Self.lutEntryCount {
+            let color = Self.evaluateColor(
+                stops: stops,
+                isUniformUnitGrid: isUniformUnitGrid,
+                segmentCount: segmentCount,
+                segmentScale: segmentScale,
+                at: Double(index) / scale
+            )
+            let packed = Self.packRGBA8888(r: color.r, g: color.g, b: color.b)
+            normal[index] = packed
+            inverted[maxIndex - index] = packed
+        }
+        self.normalRGBA8888LUT = normal
+        self.invertedRGBA8888LUT = inverted
     }
 
     @inline(__always)
     public func color(at value: Double) -> (r: Double, g: Double, b: Double) {
+        Self.evaluateColor(
+            stops: stops,
+            isUniformUnitGrid: isUniformUnitGrid,
+            segmentCount: segmentCount,
+            segmentScale: segmentScale,
+            at: value
+        )
+    }
+
+    @inline(__always)
+    func packedColor(at value: Double) -> UInt32 {
+        let c = color(at: value)
+        return Self.packRGBA8888(r: c.r, g: c.g, b: c.b)
+    }
+
+    @inline(__always)
+    static func packRGBA8888(r: Double, g: Double, b: Double, a: UInt8 = 255) -> UInt32 {
+        let r8 = UInt8(min(255, max(0, (r * 255).rounded())))
+        let g8 = UInt8(min(255, max(0, (g * 255).rounded())))
+        let b8 = UInt8(min(255, max(0, (b * 255).rounded())))
+        // Pack 0xAA_BB_GG_RR on little-endian so raw bytes are [R, G, B, A]
+        // matching CGImageAlphaInfo.premultipliedLast / default byteOrder32Big.
+        return (UInt32(r8) | (UInt32(g8) << 8) | (UInt32(b8) << 16) | (UInt32(a) << 24)).littleEndian
+    }
+
+    @inline(__always)
+    private static func evaluateColor(
+        stops: [PaletteStop],
+        isUniformUnitGrid: Bool,
+        segmentCount: Int,
+        segmentScale: Double,
+        at value: Double
+    ) -> (r: Double, g: Double, b: Double) {
         guard let first = stops.first, let last = stops.last else {
             return (value, value, value)
         }

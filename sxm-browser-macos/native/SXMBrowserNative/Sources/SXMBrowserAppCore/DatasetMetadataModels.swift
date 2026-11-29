@@ -263,10 +263,28 @@ public struct DatasetTagV1:
         try self.init(
             id: container.decode(UUID.self, forKey: .id),
             name: container.decode(String.self, forKey: .name),
-            sxmPaths: container.decode(
+            sxmPaths: container.decodeIfPresent(
                 [DatasetRelativePath].self,
                 forKey: .sxmPaths
-            )
+            ) ?? []
+        )
+    }
+
+    private init(
+        validatedID id: UUID,
+        validatedName name: String,
+        validatedSXMPaths sxmPaths: [DatasetRelativePath]
+    ) {
+        self.id = id
+        self.name = name
+        self.sxmPaths = sxmPaths
+    }
+
+    func withSortedSXMPaths() -> DatasetTagV1 {
+        DatasetTagV1(
+            validatedID: id,
+            validatedName: name,
+            validatedSXMPaths: sxmPaths.sorted()
         )
     }
 
@@ -739,22 +757,22 @@ public struct DatasetRecordV1: Codable, Equatable, Identifiable, Sendable {
                 String.self,
                 forKey: .lastKnownPath
             ),
-            tags: container.decode(
+            tags: container.decodeIfPresent(
                 [DatasetTagV1].self,
                 forKey: .tags
-            ),
-            manualAssociations: container.decode(
+            ) ?? [],
+            manualAssociations: container.decodeIfPresent(
                 [DatasetManualAssociationV1].self,
                 forKey: .manualAssociations
-            ),
-            hiddenDATPaths: container.decode(
+            ) ?? [],
+            hiddenDATPaths: container.decodeIfPresent(
                 [DatasetRelativePath].self,
                 forKey: .hiddenDATPaths
-            ),
-            spectrumAxisPreferences: container.decode(
+            ) ?? [],
+            spectrumAxisPreferences: container.decodeIfPresent(
                 [SpectrumAxisPreferenceV1].self,
                 forKey: .spectrumAxisPreferences
-            ),
+            ) ?? [],
             updatedAt: container.decode(Date.self, forKey: .updatedAt)
         )
     }
@@ -872,10 +890,10 @@ public struct DatasetMetadataDocumentV1: Codable, Equatable, Sendable {
                 UUID.self,
                 forKey: .lastOpenedDatasetID
             ),
-            datasets: container.decode(
+            datasets: container.decodeIfPresent(
                 [DatasetRecordV1].self,
                 forKey: .datasets
-            )
+            ) ?? []
         )
     }
 
@@ -952,38 +970,60 @@ private func validateUpdateDate(_ date: Date) throws {
     }
 }
 
+func validateUniqueTags(
+    _ tags: [DatasetTagV1],
+    onDuplicateID: (Int, UUID) throws -> Void,
+    onDuplicateName: (Int, String) throws -> Void
+) rethrows {
+    var seenIDs: Set<UUID> = []
+    var seenNames: Set<String> = []
+    for (index, tag) in tags.enumerated() {
+        if !seenIDs.insert(tag.id).inserted {
+            try onDuplicateID(index, tag.id)
+        }
+        let key = canonicalTagComparisonKey(tag.name)
+        if !seenNames.insert(key).inserted {
+            try onDuplicateName(index, tag.name)
+        }
+    }
+}
+
 private func validateTags(
     _ tags: [DatasetTagV1]
 ) throws -> [DatasetTagV1] {
-    var seenIDs: Set<UUID> = []
-    var seenNames: Set<String> = []
-    for tag in tags {
-        guard seenIDs.insert(tag.id).inserted else {
-            throw DatasetMetadataValidationError.duplicateTagID(tag.id)
+    try validateUniqueTags(
+        tags,
+        onDuplicateID: { _, id in
+            throw DatasetMetadataValidationError.duplicateTagID(id)
+        },
+        onDuplicateName: { _, name in
+            throw DatasetMetadataValidationError.duplicateTagName(name)
         }
-        let key = canonicalTagComparisonKey(tag.name)
-        guard seenNames.insert(key).inserted else {
-            throw DatasetMetadataValidationError.duplicateTagName(tag.name)
-        }
-    }
+    )
     return tags
 }
 
-private func canonicalAssociations(
-    _ associations: [DatasetManualAssociationV1]
+func canonicalAssociations(
+    _ associations: [DatasetManualAssociationV1],
+    onDuplicate: ((Int, DatasetManualAssociationV1) throws -> Void)? = nil,
+    onConflict: (Int, DatasetManualAssociationV1) throws -> Void = { _, association in
+        throw DatasetMetadataValidationError
+            .conflictingManualAssociation(association.datPath)
+    }
 ) throws -> [DatasetManualAssociationV1] {
     var targetByDATPath: [
         DatasetRelativePath: DatasetRelativePath
     ] = [:]
     var result: [DatasetManualAssociationV1] = []
-    for association in associations {
+    for (index, association) in associations.enumerated() {
         _ = try association.datPath.validated(for: .dat)
         _ = try association.sxmPath.validated(for: .sxm)
         if let existing = targetByDATPath[association.datPath] {
-            guard existing == association.sxmPath else {
-                throw DatasetMetadataValidationError
-                    .conflictingManualAssociation(association.datPath)
+            if existing == association.sxmPath {
+                try onDuplicate?(index, association)
+                continue
             }
+            try onConflict(index, association)
             continue
         }
         targetByDATPath[association.datPath] = association.sxmPath
@@ -992,19 +1032,25 @@ private func canonicalAssociations(
     return result
 }
 
-private func canonicalAxisPreferences(
-    _ preferences: [SpectrumAxisPreferenceV1]
+func canonicalAxisPreferences(
+    _ preferences: [SpectrumAxisPreferenceV1],
+    onDuplicate: ((Int, SpectrumAxisPreferenceV1) throws -> Void)? = nil,
+    onConflict: (Int, SpectrumAxisPreferenceV1) throws -> Void = { _, preference in
+        throw DatasetMetadataValidationError
+            .conflictingAxisPreference(preference.key)
+    }
 ) throws -> [SpectrumAxisPreferenceV1] {
     var selectionByKey: [
         SpectrumAxisPreferenceKeyV1: AxisSelection
     ] = [:]
     var result: [SpectrumAxisPreferenceV1] = []
-    for preference in preferences {
+    for (index, preference) in preferences.enumerated() {
         if let existing = selectionByKey[preference.key] {
-            guard existing == preference.selection else {
-                throw DatasetMetadataValidationError
-                    .conflictingAxisPreference(preference.key)
+            if existing == preference.selection {
+                try onDuplicate?(index, preference)
+                continue
             }
+            try onConflict(index, preference)
             continue
         }
         selectionByKey[preference.key] = preference.selection
@@ -1013,16 +1059,19 @@ private func canonicalAxisPreferences(
     return result
 }
 
-private func orderedUnique<Element: Hashable>(
+func orderedUnique<Element: Hashable>(
     _ values: [Element],
+    onDuplicate: ((Int, Element) throws -> Void)? = nil,
     validating validate: (Element) throws -> Element
 ) throws -> [Element] {
     var seen: Set<Element> = []
     var result: [Element] = []
-    for value in values {
+    for (index, value) in values.enumerated() {
         let validated = try validate(value)
         if seen.insert(validated).inserted {
             result.append(validated)
+        } else {
+            try onDuplicate?(index, validated)
         }
     }
     return result

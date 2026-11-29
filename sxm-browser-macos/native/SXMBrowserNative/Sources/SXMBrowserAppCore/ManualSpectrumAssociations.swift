@@ -1,4 +1,5 @@
 import Foundation
+import SXMBrowserCore
 
 public enum ManualSpectrumAssociationResolution: Equatable, Sendable {
     case automaticAllowed
@@ -143,5 +144,30 @@ public struct ManualAssociationUpdatePlan: Equatable, Sendable {
             }
             return lhs.datPath.rawValue < rhs.datPath.rawValue
         }
+    }
+}
+
+public struct ManualAssociationRemovalPlan: Equatable, Sendable {
+    public let removedCount: Int
+    public let associations: [DatasetManualAssociationV1]
+
+    public init(
+        datIDs: Set<SpectroscopyFile.ID>,
+        pathIndex: DatasetPathIndex,
+        existing: [DatasetManualAssociationV1]
+    ) {
+        let removedPaths = Set(
+            datIDs.compactMap { pathIndex.datPath(for: $0) }
+        )
+        guard !removedPaths.isEmpty else {
+            self.removedCount = 0
+            self.associations = existing
+            return
+        }
+        let remaining = existing.filter {
+            !removedPaths.contains($0.datPath)
+        }
+        self.removedCount = existing.count - remaining.count
+        self.associations = remaining
     }
 }

@@ -1,8 +1,24 @@
-import AppKit
+import CoreGraphics
 import Foundation
 import SXMBrowserCore
 import Testing
 @testable import SXMBrowserAppCore
+
+private func makeTestCGImage(width: Int, height: Int = 1) -> CGImage {
+    let resolvedWidth = max(1, width)
+    let resolvedHeight = max(1, height)
+    let colorSpace = CGColorSpace(name: CGColorSpace.sRGB)!
+    let context = CGContext(
+        data: nil,
+        width: resolvedWidth,
+        height: resolvedHeight,
+        bitsPerComponent: 8,
+        bytesPerRow: resolvedWidth * 4,
+        space: colorSpace,
+        bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+    )!
+    return context.makeImage()!
+}
 
 private enum TestCoordinatorError: Error, LocalizedError, Sendable {
     case stage(RenderFailureStage)
@@ -194,7 +210,7 @@ private actor TestRenderBackend: RenderBackend {
     private let processGate:
         SuspensionGate<ProcessCall, Matrix>?
     private let imageGate:
-        SuspensionGate<ImageCall, NSImage>?
+        SuspensionGate<ImageCall, CGImage>?
     private let histogramGate:
         SuspensionGate<HistogramCall, HistogramDistribution>?
     private let nilStatistics: Bool
@@ -212,7 +228,7 @@ private actor TestRenderBackend: RenderBackend {
         processGate:
             SuspensionGate<ProcessCall, Matrix>? = nil,
         imageGate:
-            SuspensionGate<ImageCall, NSImage>? = nil,
+            SuspensionGate<ImageCall, CGImage>? = nil,
         histogramGate:
             SuspensionGate<
                 HistogramCall,
@@ -299,7 +315,7 @@ private actor TestRenderBackend: RenderBackend {
     func image(
         _ matrix: Matrix,
         options: RenderOptions
-    ) async throws -> NSImage {
+    ) async throws -> CGImage {
         imageCount += 1
         self.options.append(options)
         if failureStage == .imageRender {
@@ -312,11 +328,9 @@ private actor TestRenderBackend: RenderBackend {
         }
         let marker = max(
             1,
-            CGFloat(matrix.values.first ?? 1)
+            Int(matrix.values.first ?? 1)
         )
-        return NSImage(
-            size: NSSize(width: marker, height: 1)
-        )
+        return makeTestCGImage(width: marker, height: 1)
     }
 
     func counts() -> BackendCounts {
@@ -352,7 +366,7 @@ private struct CoordinatorVisiblePresentation {
     let titleIdentity: String
 
     var imageMarker: CGFloat {
-        frame.image.size.width
+        CGFloat(frame.image.width)
     }
 }
 
@@ -572,13 +586,14 @@ private func renderConfiguration(
 private func coordinator(
     reader: any SXMMatrixReading,
     backend: any RenderBackend,
-    probe: CoordinatorProbe
+    probe: CoordinatorProbe,
+    byteLimit: Int = 1_024
 ) -> RenderCoordinator {
     let coordinator = RenderCoordinator(
         matrixReader: reader,
         backend: backend,
         makeMatrixCache: {
-            MatrixLoadCache(byteLimit: 1_024)
+            MatrixLoadCache(byteLimit: byteLimit)
         },
         testHooks: probe.hooks
     )
@@ -689,7 +704,7 @@ func au1110419ToAu1110420LateRenderNeverPublishesStaleIdentity()
     let processGate = SuspensionGate<ProcessCall, Matrix>(
         cancellationMode: .ignore
     )
-    let imageGate = SuspensionGate<ImageCall, NSImage>()
+    let imageGate = SuspensionGate<ImageCall, CGImage>()
     let histogramGate = SuspensionGate<
         HistogramCall,
         HistogramDistribution
@@ -750,9 +765,7 @@ func au1110419ToAu1110420LateRenderNeverPublishesStaleIdentity()
 
     await imageGate.succeed(
         id: imageCall.id,
-        with: NSImage(
-            size: NSSize(width: CGFloat(secondMarker), height: 1)
-        )
+        with: makeTestCGImage(width: secondMarker, height: 1)
     )
     await probe.waitForImages(1)
     await histogramGate.succeed(
@@ -802,7 +815,7 @@ func au1110419ToAu1110420LateRenderNeverPublishesStaleIdentity()
     #expect(
         probe.images.allSatisfy {
             $0.request.fileID == second.id
-                && $0.image.size.width == CGFloat(secondMarker)
+                && $0.image.width == secondMarker
         }
     )
     #expect(
@@ -815,7 +828,7 @@ func au1110419ToAu1110420LateRenderNeverPublishesStaleIdentity()
     )
     #expect(finalFrame.request == expectedRequest)
     #expect(finalFrame.request.fileID == second.id)
-    #expect(finalFrame.image.size.width == CGFloat(secondMarker))
+    #expect(finalFrame.image.width == secondMarker)
     #expect(finalStats.statistics.min == Double(secondMarker))
     #expect(finalStats.statistics.mean == Double(secondMarker))
     #expect(finalStats.distribution.counts == [secondMarker])
@@ -1078,7 +1091,7 @@ func beginDatasetRejectsAnImageThatIgnoresCancellation()
     async throws
 {
     let imageGate =
-        SuspensionGate<ImageCall, NSImage>(
+        SuspensionGate<ImageCall, CGImage>(
             cancellationMode: .ignore
         )
     let reader = TestMatrixReader()
@@ -1100,7 +1113,7 @@ func beginDatasetRejectsAnImageThatIgnoresCancellation()
 
     await imageGate.succeed(
         id: oldCall.id,
-        with: NSImage(size: NSSize(width: 99, height: 1))
+        with: makeTestCGImage(width: 99, height: 1)
     )
     await probe.waitUntilEnded(.image(oldRequest.requestID))
 
@@ -1196,7 +1209,7 @@ func staleOrdinaryImageFailureCannotClearNewerFrame()
     async throws
 {
     let imageGate =
-        SuspensionGate<ImageCall, NSImage>(
+        SuspensionGate<ImageCall, CGImage>(
             cancellationMode: .ignore
         )
     let reader = TestMatrixReader()
@@ -1224,7 +1237,7 @@ func staleOrdinaryImageFailureCannotClearNewerFrame()
 
     await imageGate.succeed(
         id: secondCall.id,
-        with: NSImage(size: NSSize(width: 2, height: 1))
+        with: makeTestCGImage(width: 2, height: 1)
     )
     await probe.waitForImages(1)
     await imageGate.fail(
@@ -1273,5 +1286,144 @@ func renderAndExternalMatrixAccessShareTheMatrixCache()
         key: key
     )
     #expect(reloaded.values == [8])
+    #expect(await reader.invocationCount == 2)
+}
+
+@Test
+@MainActor
+func ephemeralMatrixLoadsThroughCoordinatorDoNotEvictPrimaryViewerMatrix()
+    async throws
+{
+    let reader = TestMatrixReader()
+    let backend = TestRenderBackend()
+    let probe = CoordinatorProbe()
+    let coordinator = coordinator(
+        reader: reader,
+        backend: backend,
+        probe: probe,
+        byteLimit: 4
+    )
+    let primaryFile = metadata(marker: 42, filename: "primary.sxm")
+    let key = MatrixKey(channel: "Z", direction: .fwd)
+
+    coordinator.render(
+        file: primaryFile,
+        configuration: renderConfiguration()
+    )
+    await probe.waitForImages(1)
+    #expect(await reader.invocationCount == 1)
+
+    for index in 0..<50 {
+        let thumbFile = metadata(
+            marker: index + 100,
+            filename: "thumb-\(index).sxm"
+        )
+        let matrix = try await coordinator.matrix(
+            for: thumbFile,
+            key: key,
+            priority: .utility,
+            cachePolicy: .ephemeral
+        )
+        #expect(matrix.values == [Float(index + 100)])
+    }
+    #expect(await reader.invocationCount == 51)
+
+    let cachedPrimary = try await coordinator.matrix(
+        for: primaryFile,
+        key: key
+    )
+    #expect(cachedPrimary.values == [42])
+    #expect(await reader.invocationCount == 51)
+}
+
+@Test
+@MainActor
+func coordinatorPrimaryMatrixJoinPromotesInFlightEphemeralLoad()
+    async throws
+{
+    let readGate = SuspensionGate<MatrixReadCall, Matrix>()
+    let reader = TestMatrixReader(gate: readGate)
+    let backend = TestRenderBackend()
+    let probe = CoordinatorProbe()
+    let coordinator = coordinator(
+        reader: reader,
+        backend: backend,
+        probe: probe,
+        byteLimit: 4
+    )
+    var readStarts = readGate.starts.makeAsyncIterator()
+    let promotedFile = metadata(marker: 77, filename: "promoted.sxm")
+    let key = MatrixKey(channel: "Z", direction: .fwd)
+
+    let ephemeralTask = Task(priority: .utility) {
+        try await coordinator.matrix(
+            for: promotedFile,
+            key: key,
+            priority: .utility,
+            cachePolicy: .ephemeral
+        )
+    }
+    let readCall = try #require(await readStarts.next())
+    let cacheKey = MatrixCacheKey(
+        datasetRevision: coordinator.datasetRevision,
+        fileID: promotedFile.id,
+        path: promotedFile.path,
+        modifiedTime: promotedFile.modifiedTime,
+        matrixKey: key
+    )
+    #expect(await coordinator.matrixCache.activeCachePolicy(for: cacheKey) == .ephemeral)
+
+    let primaryTask = Task(priority: .userInitiated) {
+        try await coordinator.matrix(
+            for: promotedFile,
+            key: key,
+            priority: .userInitiated,
+            cachePolicy: .primary
+        )
+    }
+    var joined = false
+    for _ in 0..<2_000 {
+        if await coordinator.matrixCache.activeWaiterCount(for: cacheKey) == 2,
+           await coordinator.matrixCache.activeCachePolicy(for: cacheKey) == .primary {
+            joined = true
+            break
+        }
+        await Task.yield()
+    }
+    #expect(joined)
+
+    await readGate.succeed(
+        id: readCall.id,
+        with: Matrix(width: 1, height: 1, values: [77])
+    )
+    let ephemeralMatrix = try await ephemeralTask.value
+    let primaryMatrix = try await primaryTask.value
+    #expect(ephemeralMatrix.values == [77])
+    #expect(primaryMatrix.values == [77])
+    #expect(await reader.invocationCount == 1)
+
+    // Subsequent ephemeral traffic must not evict the promoted primary entry.
+    let otherFile = metadata(marker: 88, filename: "other-thumb.sxm")
+    let otherTask = Task(priority: .utility) {
+        try await coordinator.matrix(
+            for: otherFile,
+            key: key,
+            priority: .utility,
+            cachePolicy: .ephemeral
+        )
+    }
+    let otherCall = try #require(await readStarts.next())
+    await readGate.succeed(
+        id: otherCall.id,
+        with: Matrix(width: 1, height: 1, values: [88])
+    )
+    _ = try await otherTask.value
+    #expect(await reader.invocationCount == 2)
+
+    let cachedPromoted = try await coordinator.matrix(
+        for: promotedFile,
+        key: key
+    )
+    #expect(cachedPromoted.values == [77])
     #expect(await reader.invocationCount == 2)
 }

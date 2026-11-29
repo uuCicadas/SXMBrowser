@@ -10,6 +10,20 @@ struct MainImageView: View {
 
     var body: some View {
         VStack(spacing: 0) {
+            if let banner = model.noticePresentation.banner {
+                UserNoticeBanner(
+                    notice: banner,
+                    onAction: model.performNoticeAction,
+                    onDismiss: { model.dismissNoticeBanner(id: banner.id) }
+                )
+                .transition(BrowserMotion.reveal(from: .top, reduceMotion: reduceMotion))
+            }
+
+            if model.shouldPresentMetadataWarning {
+                MetadataWarningStrip(model: model)
+                    .transition(BrowserMotion.reveal(from: .top, reduceMotion: reduceMotion))
+            }
+
             if model.selectionActionPresentation.placement
                 == .actionBar {
                 SelectionActionBar(model: model)
@@ -22,36 +36,72 @@ struct MainImageView: View {
             }
             .browserMotion(.navigation, value: model.mode)
         }
+        .browserMotion(.disclosure, value: model.noticePresentation.banner)
+        .browserMotion(.disclosure, value: model.shouldPresentMetadataWarning)
         .browserMotion(.disclosure, value: model.selectionActionPresentation.placement)
-        .background(AppTheme.page)
+        .background(AppTheme.bgStage)
         .overlay {
-            KeyboardCommandOverlay { command in
-                switch command {
-                case .move(
-                    let direction,
-                    let extendingSelection
-                ):
-                    model.moveSelectionForArrow(
-                        direction,
-                        extendingSelection:
-                            extendingSelection
-                    )
-                    return true
-                case .openSelection:
-                    guard model.mode == .grid,
-                          model.selectedFile != nil else {
-                        return false
+            KeyboardCommandOverlay(
+                onCommand: { command in
+                    switch command {
+                    case .move(
+                        let direction,
+                        let extendingSelection,
+                        let isRepeat
+                    ):
+                        model.moveSelectionForArrow(
+                            direction,
+                            extendingSelection: extendingSelection,
+                            isRepeat: isRepeat
+                        )
+                        return true
+                    case .openSelection:
+                        guard model.mode == .grid,
+                              model.selectedFile != nil else {
+                            return false
+                        }
+                        model.setMode(.single)
+                        return true
+                    case .showGrid:
+                        guard model.mode == .single else {
+                            return false
+                        }
+                        model.setMode(.grid)
+                        return true
+                    case .jumpToStart:
+                        guard !model.visibleFiles.isEmpty else {
+                            return false
+                        }
+                        model.jumpToBoundary(start: true)
+                        return true
+                    case .jumpToEnd:
+                        guard !model.visibleFiles.isEmpty else {
+                            return false
+                        }
+                        model.jumpToBoundary(start: false)
+                        return true
+                    case .pageUp:
+                        guard !model.visibleFiles.isEmpty else {
+                            return false
+                        }
+                        model.stepPage(forward: false)
+                        return true
+                    case .pageDown:
+                        guard !model.visibleFiles.isEmpty else {
+                            return false
+                        }
+                        model.stepPage(forward: true)
+                        return true
+                    case .quickLook:
+                        return model.toggleQuickLookPreview()
                     }
-                    model.setMode(.single)
-                    return true
-                case .showGrid:
-                    guard model.mode == .single else {
-                        return false
-                    }
-                    model.setMode(.grid)
+                },
+                onZoomIn: {
+                    guard model.canZoomViewerIn else { return false }
+                    model.zoomViewerIn()
                     return true
                 }
-            }
+            )
         }
     }
 
@@ -160,8 +210,83 @@ struct MainImageView: View {
     }
 }
 
+internal enum ToolbarPresentation {
+    static func folderTitle(folder: URL?) -> String {
+        guard let folder else { return "SXM Browser" }
+        let name = folder.lastPathComponent
+        return name.isEmpty ? folder.path : name
+    }
+
+    static func folderSubtitle(
+        folder: URL?,
+        loadState: DatasetLoadState,
+        watchState: DatasetWatchState,
+        sxmCount: Int,
+        datCount: Int
+    ) -> String {
+        switch loadState {
+        case .idle:
+            guard folder != nil || sxmCount > 0 else {
+                return "No folder open"
+            }
+        case .loading:
+            return "Scanning folder…"
+        case .failed:
+            return "Folder unavailable"
+        case .ready:
+            break
+        }
+
+        let watchLabel: String
+        switch watchState {
+        case .watching:
+            watchLabel = "Watching"
+        case .degraded:
+            watchLabel = "Watch paused"
+        case .idle:
+            watchLabel = "Ready"
+        }
+        return "\(sxmCount) SXM · \(datCount) DAT · \(watchLabel)"
+    }
+}
+
+internal enum ToolbarPalettePresentation {
+    @MainActor
+    static func activePalette(for model: AppModel) -> PaletteName {
+        if model.selectedFile != nil, !model.selectedChannel.isEmpty {
+            return model.selectedPalette
+        }
+        return model.stmPreviewPalette
+    }
+
+    static func scopeTitle(for scope: PaletteApplicationScope) -> String {
+        switch scope {
+        case .currentImage:
+            "Current Image Only"
+        case .allSimilarChannels:
+            "All Similar Channels"
+        }
+    }
+
+    static func scopeOptionLabel(
+        _ scope: PaletteApplicationScope,
+        activeScope: PaletteApplicationScope
+    ) -> String {
+        let marker = activeScope == scope ? "◉" : "○"
+        return "\(marker) \(scopeTitle(for: scope))"
+    }
+}
+
 struct BrowserToolbar: CustomizableToolbarContent {
     @Bindable var model: AppModel
+
+    internal static func showsZoomControls(for mode: BrowserMode) -> Bool {
+        mode == .single
+    }
+
+    private var activePalette: PaletteName {
+        ToolbarPalettePresentation.activePalette(for: model)
+    }
 
     var body: some CustomizableToolbarContent {
         ToolbarItem(id: "sidebar", placement: .navigation) {
@@ -171,6 +296,11 @@ struct BrowserToolbar: CustomizableToolbarContent {
                 Label("File List", systemImage: "sidebar.left")
             }
             .help(model.actualSidebarVisible ? "Hide file list" : "Show file list")
+        }
+        .customizationBehavior(.disabled)
+
+        ToolbarItem(id: "folder-summary", placement: .navigation) {
+            ToolbarFolderSummaryView(model: model)
         }
         .customizationBehavior(.disabled)
 
@@ -207,14 +337,16 @@ struct BrowserToolbar: CustomizableToolbarContent {
             .help("Next visible file")
         }
 
-        ToolbarItem(id: "image-zoom") {
-            ViewerZoomControls(model: model)
+        if Self.showsZoomControls(for: model.mode) {
+            ToolbarItem(id: "image-zoom") {
+                ViewerZoomControls(model: model)
+            }
         }
 
         ToolbarItem(id: "file-position", placement: .status) {
             Text(model.selectedPositionText)
-                .font(.caption.monospacedDigit())
-                .foregroundStyle(.secondary)
+                .font(AppTheme.Typography.secondary.monospacedDigit())
+                .foregroundStyle(AppTheme.textSecondary)
                 .help("File position")
         }
 
@@ -232,29 +364,60 @@ struct BrowserToolbar: CustomizableToolbarContent {
             browserActionsMenu
         }
 
-        ToolbarItem(id: "stm-palette", placement: .primaryAction) {
+        ToolbarItem(id: "palette", placement: .primaryAction) {
             Menu {
-                Picker("STM preview palette", selection: Binding(
-                    get: { model.stmPreviewPalette },
-                    set: { model.setSTMPreviewPalette($0) }
-                )) {
-                    ForEach(PaletteName.allCases, id: \.self) { palette in
-                        Text(palette.label).tag(palette)
+                Section("Color Palette") {
+                    Picker("Color Palette", selection: Binding(
+                        get: { activePalette },
+                        set: { model.viewer.applyPalette($0) }
+                    )) {
+                        ForEach(PaletteName.allCases, id: \.self) { palette in
+                            Label {
+                                Text(palette.label)
+                            } icon: {
+                                Image(nsImage: PaletteSwatchRenderer.image(for: palette))
+                            }
+                            .tag(palette)
+                        }
+                    }
+                    .pickerStyle(.inline)
+                    .labelsHidden()
+                }
+
+                Divider()
+
+                Section("Apply to:") {
+                    ForEach(PaletteApplicationScope.allCases) { scope in
+                        Button {
+                            model.viewer.setPaletteScope(scope)
+                        } label: {
+                            Text(
+                                ToolbarPalettePresentation.scopeOptionLabel(
+                                    scope,
+                                    activeScope: model.paletteScope
+                                )
+                            )
+                        }
                     }
                 }
-                .pickerStyle(.inline)
             } label: {
-                HStack(spacing: 5) {
-                    PaletteSwatch(palette: model.stmPreviewPalette)
-                    Text("STM")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
+                HStack(spacing: AppTheme.Spacing.xs) {
+                    PaletteSwatch(palette: activePalette)
+                    Text(activePalette.label)
+                        .font(AppTheme.Typography.secondary)
+                        .foregroundStyle(AppTheme.textPrimary)
+                        .lineLimit(1)
                 }
             }
             .menuStyle(.borderlessButton)
             .fixedSize()
-            .help("STM preview palette: \(model.stmPreviewPalette.label)")
-            .accessibilityLabel("STM preview palette")
+            .help(
+                "Color palette: \(activePalette.label) (\(ToolbarPalettePresentation.scopeTitle(for: model.paletteScope)))"
+            )
+            .accessibilityLabel("Color palette")
+            .accessibilityValue(
+                "\(activePalette.label), \(ToolbarPalettePresentation.scopeTitle(for: model.paletteScope))"
+            )
         }
 
         ToolbarItem(id: "inspector", placement: .primaryAction) {
@@ -343,6 +506,16 @@ struct BrowserToolbar: CustomizableToolbarContent {
             }
 
             Button {
+                _ = model.copySelectedImageToPasteboard()
+            } label: {
+                Label(
+                    "Copy Image",
+                    systemImage: "doc.on.doc"
+                )
+            }
+            .disabled(model.selectedImage == nil)
+
+            Button {
                 model.exportPNG()
             } label: {
                 Label(
@@ -385,7 +558,7 @@ struct BrowserToolbar: CustomizableToolbarContent {
             }
         } label: {
             Image(systemName: "ellipsis.circle")
-                .font(.body)
+                .font(AppTheme.Typography.body)
         }
         .menuStyle(.borderlessButton)
         .fixedSize()
@@ -394,8 +567,44 @@ struct BrowserToolbar: CustomizableToolbarContent {
     }
 }
 
-/// Compact gradient chip that shows the current STM preview palette at a
-/// glance; the surrounding menu lists every palette. Drawn as an NSImage so
+private struct ToolbarFolderSummaryView: View {
+    let model: AppModel
+
+    private var title: String {
+        ToolbarPresentation.folderTitle(folder: model.folder)
+    }
+
+    private var subtitle: String {
+        ToolbarPresentation.folderSubtitle(
+            folder: model.folder,
+            loadState: model.datasetLoadState,
+            watchState: model.watchState,
+            sxmCount: model.files.count,
+            datCount: model.spectra.count
+        )
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 1) {
+            Text(title)
+                .font(AppTheme.Typography.section)
+                .foregroundStyle(AppTheme.textPrimary)
+                .lineLimit(1)
+                .truncationMode(.middle)
+            Text(subtitle)
+                .font(AppTheme.Typography.meta.monospacedDigit())
+                .foregroundStyle(AppTheme.textSecondary)
+                .lineLimit(1)
+                .truncationMode(.tail)
+        }
+        .frame(minWidth: 110, maxWidth: 240, alignment: .leading)
+        .padding(.horizontal, AppTheme.Spacing.xs)
+        .accessibilityElement(children: .combine)
+    }
+}
+
+/// Compact gradient chip that shows the current color palette at a glance;
+/// the surrounding menu lists every palette and scope. Drawn as an NSImage so
 /// toolbar menu labels keep the bitmap instead of collapsing it to text.
 private struct PaletteSwatch: View {
     let palette: PaletteName
@@ -405,11 +614,11 @@ private struct PaletteSwatch: View {
             .renderingMode(.original)
             .resizable()
             .frame(width: 42, height: 13)
-            .clipShape(RoundedRectangle(cornerRadius: 3, style: .continuous))
+            .clipShape(AppTheme.Radius.shape(AppTheme.Radius.badge))
             .overlay(
-                RoundedRectangle(cornerRadius: 3, style: .continuous)
+                AppTheme.Radius.shape(AppTheme.Radius.badge)
                     .strokeBorder(
-                        Color(nsColor: .separatorColor),
+                        AppTheme.borderSubtle,
                         lineWidth: 0.5
                     )
             )
@@ -417,7 +626,7 @@ private struct PaletteSwatch: View {
     }
 }
 
-private enum PaletteSwatchRenderer {
+internal enum PaletteSwatchRenderer {
     static func image(for palette: PaletteName) -> NSImage {
         let pointSize = NSSize(width: 42, height: 13)
         let pixelWidth = 84
@@ -528,7 +737,7 @@ private struct ViewerZoomControls: View {
             }
         } label: {
             Text(model.viewerZoomLabel)
-                .font(.caption.monospacedDigit())
+                .font(AppTheme.Typography.secondary.monospacedDigit())
                 .frame(minWidth: 62)
         }
         .menuStyle(.borderlessButton)
@@ -540,23 +749,184 @@ private struct ViewerZoomControls: View {
     }
 }
 
+private struct SemanticNoticeBannerContainer<Content: View>: View {
+    let severity: NoticeSeverity
+    @Environment(\.colorSchemeContrast) private var contrast
+    @ViewBuilder let content: Content
+
+    var body: some View {
+        content
+            .padding(.leading, AppTheme.Spacing.md)
+            .padding(.trailing, AppTheme.Spacing.md)
+            .padding(.vertical, AppTheme.Spacing.sm)
+            .frame(maxWidth: .infinity)
+            .background {
+                Rectangle()
+                    .fill(.regularMaterial)
+                    .overlay(
+                        severity.bannerTintColor
+                            .opacity(AppTheme.Opacity.backdropScrim)
+                    )
+            }
+            .overlay(alignment: .leading) {
+                Rectangle()
+                    .fill(accentColor)
+                    .frame(width: contrast == .increased ? 5 : AppTheme.Spacing.xs)
+                    .accessibilityHidden(true)
+            }
+            .overlay(alignment: .bottom) {
+                Rectangle()
+                    .fill(AppTheme.borderSubtle)
+                    .frame(height: contrast == .increased ? 2 : 1)
+                    .accessibilityHidden(true)
+            }
+    }
+
+    private var accentColor: Color {
+        contrast == .increased ? AppTheme.textPrimary : severity.statusColor
+    }
+}
+
+private struct UserNoticeBanner: View {
+    let notice: UserNotice
+    let onAction: (NoticeAction) -> Void
+    let onDismiss: () -> Void
+    @Environment(\.colorSchemeContrast) private var contrast
+
+    var body: some View {
+        SemanticNoticeBannerContainer(severity: notice.severity) {
+            HStack(alignment: .center, spacing: AppTheme.Spacing.sm) {
+                Image(systemName: notice.severity.symbolName)
+                    .font(AppTheme.Typography.body.weight(.semibold))
+                    .foregroundStyle(contrast == .increased ? AppTheme.textPrimary : notice.severity.statusColor)
+                    .accessibilityHidden(true)
+
+                VStack(alignment: .leading, spacing: 1) {
+                    Text(notice.title)
+                        .font(AppTheme.Typography.body.weight(.semibold))
+                        .foregroundStyle(AppTheme.textPrimary)
+                    Text(notice.message)
+                        .font(AppTheme.Typography.secondary)
+                        .foregroundStyle(AppTheme.textSecondary)
+                        .lineLimit(2)
+                        .truncationMode(.tail)
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .layoutPriority(1)
+                .accessibilityElement(children: .ignore)
+                .accessibilityLabel(notice.title)
+                .accessibilityValue(notice.message)
+
+                ForEach(notice.actions, id: \.self) { action in
+                    Button(action.label) {
+                        onAction(action)
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                    .help(action.helpText)
+                }
+
+                Button(action: onDismiss) {
+                    Image(systemName: "xmark")
+                        .font(AppTheme.Typography.secondary.weight(.semibold))
+                        .frame(width: 18, height: 18)
+                }
+                .buttonStyle(.borderless)
+                .help("Dismiss notification")
+                .accessibilityLabel("Dismiss notification")
+            }
+        }
+    }
+}
+
+private struct MetadataWarningStrip: View {
+    let model: AppModel
+    @Environment(\.colorSchemeContrast) private var contrast
+
+    var body: some View {
+        SemanticNoticeBannerContainer(severity: .warning) {
+            HStack(alignment: .center, spacing: AppTheme.Spacing.sm) {
+                Image(systemName: NoticeSeverity.warning.symbolName)
+                    .font(AppTheme.Typography.body.weight(.semibold))
+                    .foregroundStyle(contrast == .increased ? AppTheme.textPrimary : AppTheme.statusWarn)
+                    .accessibilityHidden(true)
+
+                VStack(alignment: .leading, spacing: 1) {
+                    Text("Metadata Features Are Limited")
+                        .font(AppTheme.Typography.body.weight(.semibold))
+                        .foregroundStyle(AppTheme.textPrimary)
+                    Text(model.metadataWarningSummary)
+                        .font(AppTheme.Typography.secondary)
+                        .foregroundStyle(AppTheme.textSecondary)
+                        .lineLimit(2)
+                        .truncationMode(.tail)
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .layoutPriority(1)
+                .accessibilityElement(children: .ignore)
+                .accessibilityLabel("Metadata warning")
+                .accessibilityValue(model.metadataWarningSummary)
+
+                Button("Details") {
+                    model.showMetadataWarningDetails()
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+                .help("Show every metadata warning")
+                .accessibilityHint(
+                    "Opens a list of all metadata issues for this dataset."
+                )
+
+                Button("Retry") {
+                    model.retryMetadataWarning()
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+                .disabled(!model.canRetryMetadataWarning)
+                .help(
+                    model.canRetryMetadataWarning
+                        ? "Retry metadata setup for the current folder"
+                        : "Retry is available after the current operation finishes"
+                )
+                .accessibilityHint(
+                    "Retries metadata setup without changing the selected file."
+                )
+
+                Button {
+                    model.dismissMetadataWarning()
+                } label: {
+                    Image(systemName: "xmark")
+                        .font(AppTheme.Typography.secondary.weight(.semibold))
+                        .frame(width: 18, height: 18)
+                }
+                .buttonStyle(.borderless)
+                .help("Dismiss metadata warning")
+                .accessibilityLabel("Dismiss metadata warning")
+                .accessibilityHint(
+                    "Hides this warning until a new metadata issue is reported."
+                )
+            }
+        }
+    }
+}
+
 private struct SelectionActionBar: View {
     let model: AppModel
 
     var body: some View {
         ViewThatFits(in: .horizontal) {
-            HStack(spacing: 10) {
+            HStack(spacing: AppTheme.Spacing.md) {
                 selectionSummary.fixedSize()
-                Spacer(minLength: 8)
-                HStack(spacing: 10) {
+                Spacer(minLength: AppTheme.Spacing.sm)
+                HStack(spacing: AppTheme.Spacing.md) {
                     selectionActions
                 }
                 .fixedSize()
             }
 
-            HStack(spacing: 10) {
+            HStack(spacing: AppTheme.Spacing.md) {
                 selectionSummary
-                Spacer(minLength: 8)
+                Spacer(minLength: AppTheme.Spacing.sm)
                 Menu {
                     selectionActions
                 } label: {
@@ -567,18 +937,18 @@ private struct SelectionActionBar: View {
             }
         }
         .controlSize(.small)
-        .padding(.horizontal, 14)
-        .padding(.vertical, 8)
-        .background(Color.accentColor.opacity(0.10))
+        .padding(.horizontal, AppTheme.Spacing.md)
+        .padding(.vertical, AppTheme.Spacing.sm)
+        .background(AppTheme.bgSelected)
         .overlay(alignment: .top) {
-            Rectangle().fill(AppTheme.separator).frame(height: 1)
+            Rectangle().fill(AppTheme.borderSubtle).frame(height: 1)
         }
     }
 
     private var selectionSummary: some View {
         Label("\(model.selectedCount) selected", systemImage: "checkmark.circle.fill")
-            .font(.callout.weight(.semibold))
-            .foregroundStyle(.primary)
+            .font(AppTheme.Typography.body.weight(.semibold))
+            .foregroundStyle(AppTheme.textPrimary)
             .lineLimit(1)
             .accessibilityLabel("\(model.selectedCount) files selected")
     }
@@ -666,14 +1036,20 @@ struct BrowserStateView<Actions: View>: View {
     @Environment(\.colorScheme) private var colorScheme
 
     var body: some View {
-        VStack(spacing: 14) {
+        VStack(spacing: AppTheme.Spacing.md) {
             if showsProgress {
                 ProgressView()
                     .controlSize(.large)
             } else {
                 ZStack {
-                    RoundedRectangle(cornerRadius: 14, style: .continuous)
-                        .fill(Color.accentColor.opacity(colorScheme == .dark ? 0.16 : 0.10))
+                    AppTheme.Radius.shape(AppTheme.Radius.modal)
+                        .fill(
+                            Color.accentColor.opacity(
+                                colorScheme == .dark
+                                    ? AppTheme.Opacity.statusTintDark
+                                    : AppTheme.Opacity.subtleTint
+                            )
+                        )
                         .frame(width: 56, height: 56)
                     Image(systemName: icon)
                         .font(.system(size: 24, weight: .medium))
@@ -682,36 +1058,36 @@ struct BrowserStateView<Actions: View>: View {
                 .accessibilityHidden(true)
             }
 
-            VStack(spacing: 6) {
+            VStack(spacing: AppTheme.Spacing.xs) {
                 Text(title)
-                    .font(.title3.weight(.semibold))
-                    .foregroundStyle(.primary)
+                    .font(AppTheme.Typography.emptyTitle)
+                    .foregroundStyle(AppTheme.textPrimary)
                 Text(message)
-                    .font(.callout)
-                    .foregroundStyle(.secondary)
+                    .font(AppTheme.Typography.secondary)
+                    .foregroundStyle(AppTheme.textSecondary)
                     .multilineTextAlignment(.center)
                     .textSelection(.enabled)
             }
 
-            HStack(spacing: 8) {
+            HStack(spacing: AppTheme.Spacing.sm) {
                 actions
             }
             .controlSize(.large)
         }
-        .padding(.horizontal, 32)
-        .padding(.vertical, 28)
+        .padding(.horizontal, AppTheme.Spacing.xxl)
+        .padding(.vertical, AppTheme.Spacing.xl)
         .frame(maxWidth: 420)
         .background(
-            RoundedRectangle(cornerRadius: 14, style: .continuous)
-                .fill(AppTheme.elevatedCard(for: colorScheme))
+            AppTheme.Radius.shape(AppTheme.Radius.modal)
+                .fill(AppTheme.bgCard)
                 .overlay(
-                    RoundedRectangle(cornerRadius: 14, style: .continuous)
-                        .stroke(AppTheme.hairlineBorder(for: colorScheme), lineWidth: 1)
+                    AppTheme.Radius.shape(AppTheme.Radius.modal)
+                        .stroke(AppTheme.borderSubtle, lineWidth: 1)
                 )
         )
-        .padding(28)
+        .padding(AppTheme.Spacing.xl)
         .frame(maxWidth: .infinity, maxHeight: .infinity)
-        .background(AppTheme.stage)
+        .background(AppTheme.bgStage)
     }
 }
 
@@ -735,10 +1111,12 @@ extension BrowserStateView where Actions == EmptyView {
 
 struct KeyboardCommandOverlay: NSViewRepresentable {
     let onCommand: (BrowserKeyboardCommand) -> Bool
+    var onZoomIn: (() -> Bool)? = nil
 
     func makeNSView(context: Context) -> KeyboardCommandCatcherView {
         let view = KeyboardCommandCatcherView()
         view.onCommand = onCommand
+        view.onZoomIn = onZoomIn
         return view
     }
 
@@ -747,6 +1125,7 @@ struct KeyboardCommandOverlay: NSViewRepresentable {
         context: Context
     ) {
         nsView.onCommand = onCommand
+        nsView.onZoomIn = onZoomIn
     }
 
     static func dismantleNSView(
@@ -760,6 +1139,7 @@ struct KeyboardCommandOverlay: NSViewRepresentable {
 @MainActor
 final class KeyboardCommandCatcherView: NSView {
     var onCommand: ((BrowserKeyboardCommand) -> Bool)?
+    var onZoomIn: (() -> Bool)?
     private var eventMonitor: Any?
 
     override var acceptsFirstResponder: Bool { true }
@@ -795,6 +1175,10 @@ final class KeyboardCommandCatcherView: NSView {
         guard isEventForThisWindow(event) else {
             return false
         }
+        if isZoomInPlusKeyEquivalent(event),
+           !AppModel.isTextInputResponder(window?.firstResponder) {
+            return onZoomIn?() ?? false
+        }
         guard let command = BrowserKeyboardRouting.command(
             forMacVirtualKeyCode: event.keyCode,
             hasCommandModifiers:
@@ -802,11 +1186,21 @@ final class KeyboardCommandCatcherView: NSView {
             isShiftPressed:
                 event.modifierFlags.contains(.shift),
             interactiveControlHasFocus:
-                interactiveControlHasFocus
+                interactiveControlHasFocus,
+            isRepeat: event.isARepeat
         ) else {
             return false
         }
         return onCommand?(command) ?? false
+    }
+
+    private func isZoomInPlusKeyEquivalent(_ event: NSEvent) -> Bool {
+        let cmdModifiers = event.modifierFlags.intersection([.command, .option, .control])
+        guard cmdModifiers == .command else { return false }
+        if event.charactersIgnoringModifiers == "+" {
+            return true
+        }
+        return event.keyCode == 24 && event.modifierFlags.contains(.shift)
     }
 
     private func isEventForThisWindow(_ event: NSEvent) -> Bool {
@@ -823,17 +1217,27 @@ final class KeyboardCommandCatcherView: NSView {
     }
 
     private var interactiveControlHasFocus: Bool {
-        guard let firstResponder =
-            window?.firstResponder as? NSView else {
+        Self.shouldTreatFirstResponderAsInteractiveControl(window?.firstResponder)
+    }
+
+    internal static func shouldTreatFirstResponderAsInteractiveControl(
+        _ firstResponder: NSResponder?
+    ) -> Bool {
+        guard let view = firstResponder as? NSView else {
             return false
         }
-        var view: NSView? = firstResponder
-        while let current = view {
-            if current is NSTextView
-                || current is NSControl {
+        var current: NSView? = view
+        while let candidate = current {
+            if candidate is NSText {
                 return true
             }
-            view = current.superview
+            if candidate is NSTableView {
+                return false
+            }
+            if candidate is NSControl {
+                return true
+            }
+            current = candidate.superview
         }
         return false
     }

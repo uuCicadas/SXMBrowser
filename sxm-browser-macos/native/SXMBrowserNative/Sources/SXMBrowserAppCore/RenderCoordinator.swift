@@ -1,14 +1,6 @@
-import AppKit
+import CoreGraphics
 import Foundation
 import SXMBrowserCore
-
-public struct UncheckedSendableImage: @unchecked Sendable {
-    public let image: NSImage
-
-    public init(_ image: NSImage) {
-        self.image = image
-    }
-}
 
 public protocol SXMMatrixReading: Sendable {
     func loadMatrix(
@@ -52,7 +44,7 @@ public protocol RenderBackend: Sendable {
     func image(
         _ matrix: Matrix,
         options: RenderOptions
-    ) async throws -> NSImage
+    ) async throws -> CGImage
 }
 
 public struct DefaultRenderBackend: RenderBackend, Sendable {
@@ -100,26 +92,23 @@ public struct DefaultRenderBackend: RenderBackend, Sendable {
     public func image(
         _ matrix: Matrix,
         options: RenderOptions
-    ) async throws -> NSImage {
-        let rendered = try await runDetachedCancellable(
+    ) async throws -> CGImage {
+        try await runDetachedCancellable(
             priority: .userInitiated
         ) {
-            UncheckedSendableImage(
-                try SXMRenderer.renderProcessedImage(
-                    matrix: matrix,
-                    options: options,
-                    cancellation: .task
-                )
+            try SXMRenderer.renderProcessedImage(
+                matrix: matrix,
+                options: options,
+                cancellation: .task
             )
         }
-        return rendered.image
     }
 }
 
 public struct CoordinatorRenderedFrame {
     public let request: RenderRequestIdentity<SXMMetadata.ID>
     public let configuration: SelectedRenderConfiguration
-    public let image: NSImage
+    public let image: CGImage
     public let stats: HistogramStats?
     public let automaticScaleMin: Double?
     public let automaticScaleMax: Double?
@@ -127,7 +116,7 @@ public struct CoordinatorRenderedFrame {
     public init(
         request: RenderRequestIdentity<SXMMetadata.ID>,
         configuration: SelectedRenderConfiguration,
-        image: NSImage,
+        image: CGImage,
         stats: HistogramStats?,
         automaticScaleMin: Double?,
         automaticScaleMax: Double?
@@ -251,7 +240,7 @@ public final class RenderCoordinator {
     private let makeMatrixCache: MatrixCacheFactory
     private let testHooks: RenderCoordinatorTestHooks?
 
-    private var matrixCache: MatrixLoadCache
+    private(set) var matrixCache: MatrixLoadCache
     private var renderRequestGate: RenderRequestGate<SXMMetadata.ID>
     private var histogramRequestGate:
         HistogramRequestGate<SXMMetadata.ID>
@@ -404,7 +393,8 @@ public final class RenderCoordinator {
     public func matrix(
         for file: SXMMetadata,
         key: MatrixKey,
-        priority: TaskPriority? = nil
+        priority: TaskPriority? = nil,
+        cachePolicy: MatrixCachePolicy = .primary
     ) async throws -> Matrix {
         let cache = matrixCache
         let revision = renderRequestGate.datasetRevision
@@ -415,7 +405,8 @@ public final class RenderCoordinator {
             datasetRevision: revision,
             cache: cache,
             reader: reader,
-            priority: priority
+            priority: priority,
+            cachePolicy: cachePolicy
         )
         try Task.checkCancellation()
         guard revision == renderRequestGate.datasetRevision,
@@ -432,6 +423,30 @@ public final class RenderCoordinator {
         Task {
             await cache.removeEntries(forStandardizedPath: path)
         }
+    }
+
+    /// Reads the processed sample at `(x, y)` directly from the cached processed matrix without allocating.
+    @MainActor
+    public func processedSample(
+        atPixelX x: Int,
+        y: Int,
+        for processedKey: ProcessedRenderKey<SXMMetadata.ID>
+    ) -> Float? {
+        guard let cache = readyCache(for: processedKey) else {
+            return nil
+        }
+        let matrix = cache.payload.processed
+        guard matrix.width > 0,
+              matrix.height > 0,
+              (0..<matrix.width).contains(x),
+              (0..<matrix.height).contains(y) else {
+            return nil
+        }
+        let index = y * matrix.width + x
+        guard matrix.values.indices.contains(index) else {
+            return nil
+        }
+        return matrix.values[index]
     }
 
     private func startProcessing(
@@ -483,7 +498,8 @@ public final class RenderCoordinator {
                     datasetRevision: key.datasetRevision,
                     cache: cache,
                     reader: reader,
-                    priority: .userInitiated
+                    priority: .userInitiated,
+                    cachePolicy: .primary
                 )
             } catch is CancellationError {
                 throw CancellationError()
@@ -601,7 +617,8 @@ public final class RenderCoordinator {
         datasetRevision: UUID,
         cache: MatrixLoadCache,
         reader: any SXMMatrixReading,
-        priority: TaskPriority?
+        priority: TaskPriority?,
+        cachePolicy: MatrixCachePolicy
     ) async throws -> Matrix {
         let cacheKey = MatrixCacheKey(
             datasetRevision: datasetRevision,
@@ -612,7 +629,8 @@ public final class RenderCoordinator {
         )
         return try await cache.matrix(
             for: cacheKey,
-            priority: priority
+            priority: priority,
+            cachePolicy: cachePolicy
         ) {
             try await reader.loadMatrix(file, key: key)
         }
@@ -662,7 +680,7 @@ public final class RenderCoordinator {
 
         imageTask = Task { [weak self] in
             defer { hooks?.didEnd(workID) }
-            let image: NSImage
+            let image: CGImage
             do {
                 image = try await backend.image(
                     matrix,

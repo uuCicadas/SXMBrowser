@@ -42,7 +42,8 @@ public enum BrowserContentProjection {
         searchIsActive: Bool,
         isSingleMode: Bool,
         selectedFileID: ID?,
-        renderState: SelectedRenderState<ID>
+        renderState: SelectedRenderState<ID>,
+        hasTransitionPlaceholder: Bool = false
     ) -> BrowserContentState<ID> {
         switch datasetState {
         case .idle:
@@ -80,7 +81,9 @@ public enum BrowserContentProjection {
                 message: message
             )
         case .idle, .loading, .ready, .failed:
-            return .renderLoading(fileID: selectedFileID)
+            return hasTransitionPlaceholder
+                ? .renderReady(fileID: selectedFileID)
+                : .renderLoading(fileID: selectedFileID)
         }
     }
 }

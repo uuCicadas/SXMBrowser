@@ -1,4 +1,4 @@
-import AppKit
+import CoreGraphics
 import Foundation
 import SXMBrowserCore
 
@@ -535,8 +535,8 @@ private func renderFirstImage(
         ),
         cancellation: .none
     )
-    guard Int(image.size.width.rounded()) == configuration.width,
-          Int(image.size.height.rounded()) == configuration.height else {
+    guard image.width == configuration.width,
+          image.height == configuration.height else {
         throw BenchmarkFailure.gate(
             "\(metadata.filename) produced an invalid first image."
         )
@@ -571,10 +571,10 @@ private func renderFirstThumbnail(
         ),
         cancellation: .none
     )
-    guard image.size.width > 0,
-          image.size.height > 0,
-          image.size.width <= 260.5,
-          image.size.height <= 260.5 else {
+    guard image.width > 0,
+          image.height > 0,
+          image.width <= 260,
+          image.height <= 260 else {
         throw BenchmarkFailure.gate(
             "\(metadata.filename) produced an invalid first thumbnail."
         )
