@@ -2,7 +2,7 @@
 
 本地 macOS 原生工具，用来快速浏览与检查 Nanonis `.sxm` 扫描图像及 `.dat` 点谱文件。
 
-当前发行版本：**v2.6.1**（Build 98，Apple Silicon · macOS 14+）。
+当前发行版本：**v3.0.0**（Build 99，Apple Silicon · macOS 14+）。
 
 ## macOS 原生版
 
@@ -102,7 +102,7 @@ Apple Silicon、macOS 14+ 的 Release 构建中执行。
 
 ```bash
 ./scripts/milestone_checkpoint.command \
-  v2.6.1 \
+  v3.0.0 \
   --sample-dir "/path/to/example-graph"
 ```
 
@@ -117,57 +117,63 @@ Apple Silicon、macOS 14+ 的 Release 构建中执行。
 native/SXMBrowserNative
 ```
 
-包含 4 个核心代码目标：`SXMBrowserCore`（解析 / 数值拟合 / sRGB 与透明 `NaN` 渲染 / `PaletteLookup` 调色板）、`SXMBrowserAppCore`（缓存 / 并发门控 / 元数据持久化 / `1-2-5` 科学刻度 / 结构化采集参数 / 二维网格导航）、`SXMBrowserNativeUI`（`@Observable` 域控制器、深浅色自适应主题令牌与模块化视图）与 `SXMBrowserNative`（轻量 `@main` 入口），以及 `SXMBrowserSmoke`、`SXMBrowserBenchmark` 验收工具。架构基线与后续演进路线见 [ROADMAP.md](ROADMAP.md)。
+包含 4 个核心代码目标：`SXMBrowserCore`（`pread` 零拷贝解析与 `O(n)` 增量扫头 / `fastMinMax` 与 Quickselect / 4,096 项 RGBA8888 LUT + `Accelerate` vDSP 渲染 / sRGB 与透明 `NaN` 着色 / 6 套 257-stop 调色板）、`SXMBrowserAppCore`（主图与缩略图缓存隔离及优先级转发 / `RenderCoordinator` 零拷贝悬停采样 / 原子持久化与损坏备份恢复 / `1-2-5` 科学刻度 / `SXMCardSummary` 与结构化采集参数 / 二维网格导航 / `ManualAssociationRemovalPlan`）、`SXMBrowserNativeUI`（`@Observable` 域控制器与 572 行轻量 `AppModel` 组合根 / 每窗口独立 `AppModel` + `SharedAppServices` / FSEvents 实时监听 / Sheet 删图与 `UndoManager` 无损还原 / 纯 Swift 动态 `NSColor` 深浅色与高对比度主题 / 模块化视图）与 `SXMBrowserNative`（轻量 `@main` 入口 / 多窗口 `WindowGroup` / `.sxm` & `.dat` 系统 UTI 关联打开与标准菜单命令），以及 `SXMBrowserSmoke`、`SXMBrowserBenchmark` 验收工具。架构基线与演进路线见 [ROADMAP.md](ROADMAP.md)，`v3.0.0` M1–M4 详细审计台账见 [design/v3.0-plan.md](design/v3.0-plan.md)。
 
-当前原生版已包含：文件夹与 `.sxm` 文件拖放导入、按文件名/记录时间/修改时间排序、侧栏右键应用内 `Open`、缩略图网格与混排网格二维方向键导航、单图自适应缩放、`:SCAN_DIR: up` 纵向方向归一化、按通道类型区分的默认配色与处理规则、channel/正反扫/processing/全局 STM 调色板切换、全链路 sRGB 色彩管理、`NaN` 停扫区域透明棋盘底板、深浅色自适应科学绘图、谱图 `.dat` 全通道解析与 X/Y 通道切换、标签与数据集元数据持久化及导入导出、Inspector 结构化物理采集参数卡片与可检索 `Raw Header`、Color Scale（支持 SI 单位与科学计数法）、无极实时拖拽 Histogram、纯 PNG 导出。
+### `v3.0.0` 里程碑摘要（M1–M4 已完成，M5 回归封版中）
 
-也可以直接把包含 `.sxm` 的文件夹拖到窗口中打开；拖入单个 `.sxm` 文件时，会打开它所在的文件夹并选中该文件。在侧栏右键条目选择 `Open`，可直接在应用内切换至 Single 大图视图。
+- **M1 · 数据可靠性底座**：旧标签迁移容错不复活（`.completedWithIssues`）、`metadata-v1.json` 损坏备份与可恢复重建、`.dat` 非目标辅助列 `Double.nan` 保留、`O(n)` `[0x1a, 0x04]` 扫头与 UTF-8/ISO-Latin1 解码、Core/AppCore 零 `AppKit`、统一 `AppTheme.formattedSI` 与外部单位后缀、`gwyddion` 与 `coolwarm` 257-stop 调色板（AFM/`Δf` 默认保留 `Basic gray`）。
+- **M2 · 渲染与 IO 性能引擎**：512² 首帧渲染中位数 **`4.404 ms`** / 缩略图 **`2.196 ms`**，64 MP 极限文件峰值内存 **`514.94 MiB`**，1,000 `.sxm` + 3,000 `.dat` 目录主线程阻塞 **`< 43 ms`**（380/380 测试全绿）。
+- **M3 · 架构拆解与系统集成**：`AppModel.swift` 精简至 **`572` LOC**，每窗口独立 `AppModel` + `SharedAppServices`、`.sxm`/`.dat` UTI 与 Finder/Dock 打开、FSEvents `DatasetFolderWatcher` 半写保护、Sheet 删图确认与 `⌘Z`/Toast 还原、跨文件色阶/通道锁（`⌘L`）、`⌥1–9` 快捷打标与侧栏手动关联重置（416/416 测试全绿）。
+- **M4 · 设计系统与原生 UI 重构**：纯 Swift 动态 `NSColor`（Light / Dark / High Contrast）、统一中性 `bgStage`、零点击跳动、值类型 `ThumbnailCard` 与两行 `SXMCardSummary`、全高原生 `List(selection:)` 侧栏（`28×28` 缩略图与实时监听底栏）、3 标签 `.grouped` Inspector（完整保留 `Δf Min/Max`）、横向 LUT 彩色直方图（`Log Y` + VoiceOver 手柄）、统一调色板/作用域菜单、光标锚定滚轮缩放与缩放胶囊、可选屏幕色条与默认关闭的 `(x, y, z)` 悬停读数、1:1 编号高对比谱点/图例及悬停十字准星（M4 基线 **450/450** 自动化测试通过；M5 持续补齐回归测试并执行封版门禁）。
+
+当前原生版已包含：多窗口独立浏览与共享只读缓存、Finder/Dock 关联打开 `.sxm`/`.dat`/文件夹与 `Open Recent`、FSEvents 实时目录监听与半写保护、`⌘R` 增量刷新、按文件名/记录时间/修改时间排序、侧栏右键应用内 `Open` 与 D10 重置手动关联、无跳动缩略图网格与混排网格二维方向键导航、Single 光标锚定滚轮缩放与浮动缩放胶囊、`:SCAN_DIR: up` 纵向方向归一化、按通道类型区分的默认配色与处理规则、工具栏/Inspector 双向同步调色板与作用域（单图 / 同类通道）切换、6 套 257-stop 调色板、全链路 sRGB 色彩管理、`NaN` 停扫区域透明棋盘底板、深浅色与高对比度自适应科学绘图、谱图 `.dat` 并发扫头与按需曲线加载、编号 1:1 测量标记/图例与曲线悬停十字准星、标签与数据集元数据持久化及导出导入、`⌥1–9` 快捷打标、Sheet 确认与 `⌘Z` 无损撤销移入废纸篓、跨文件色阶锁定（`⌘L`）、Inspector 3 标签分组（`Display` / `Info` / `Spectra`，含 `Δf Min/Max` 与可检索 `Raw Header`）、支持 SI 单位与外部单位标签的 Color Scale、无极实时拖拽横向 LUT 直方图（`Log Y` + VoiceOver）、可选屏幕竖向色条、默认关闭的底部 `(x, y, z)` 悬停读数条、剪贴板图像复制（`⌘C`）、Quick Look 预览（`Space`）及纯 PNG 导出（`⇧⌘E`）。
+
+也可以直接把包含 `.sxm`、`.dat` 的文件或文件夹拖到窗口/Dock 图标中打开（拖入或从 Finder 打开 `.dat` 时会自动打开所在目录、定位所属 `.sxm` 并聚焦对应谱线）。在侧栏右键条目选择 `Open`，可直接在应用内切换至 Single 大图视图。
 
 常用快捷键：
 
-- `Cmd+O`：打开文件夹。
-- `Cmd+F`：聚焦左侧文件名搜索框（同时匹配 `.sxm` 与关联 `.dat`，支持 100 ms 防抖与 `Escape` 清空）。
+- `Cmd+O`：打开文件夹（`File -> Open Recent` 支持最近 10 个文件夹与一键清空）。
+- `Cmd+R`：增量刷新当前文件夹（同步触发目录半写核对与重组）。
+- `Shift+Cmd+R`：在 Finder 中显示当前选中文件。
+- `Space`：Quick Look 预览当前选中文件（`.sxm` 使用渲染图，`.dat` 直接预览；文本输入聚焦时不拦截）。
+- `Cmd+C`：复制当前渲染图像（无损 PNG + TIFF 至剪贴板；文本输入聚焦时保留标准文本复制）。
+- `Cmd+F`：聚焦左侧原生文件名搜索框（同时匹配 `.sxm` 与关联 `.dat`，支持 100 ms 防抖与 `Escape` 清空）。
 - `Cmd+A`：焦点位于搜索框或数值输入框时全选文本；否则全选当前可见 `.sxm` 文件。
-- `Cmd+Delete`：将选中的 `.sxm` 文件移入废纸篓（确认后执行，并同步清理标签、手动谱图关联与轴偏好元数据）。
-- `Cmd+Option+1`：显示/隐藏左侧文件栏。
-- `Cmd+Option+2`：显示/隐藏右侧 Inspector。
+- `Cmd+Delete`：在窗口 Sheet 确认后将选中的 `.sxm` 文件移入废纸篓，并可通过 `Cmd+Z` 或 Toast「撤销」无损还原文件与标签、手动谱图关联及轴偏好元数据。
+- `Cmd+1` / `Cmd+2`：切换 Grid 网格与 Single 单图视图（Grid 下 `Return` / 小键盘 `Enter` 进入 Single，Single 下 `Esc` 返回 Grid）。
+- `Cmd+[` / `Cmd+]`：上一张 / 下一张文件（同时支持方向键、`Home` / `End` / `PageUp` / `PageDown`）。
+- `Cmd+=` / `Cmd+-` / `Cmd+0` / `Cmd+9`：放大 / 缩小 / 实际大小（100%）/ 适应窗口；Single 画布亦支持鼠标滚轮以光标为锚点缩放及双击画布切换 Fit / 100%。
+- `Cmd+L`：跨文件锁定颜色标尺（切换至不同物理量纲通道时自动解锁并轻提示）。
+- `Option+1`–`Option+9`：为当前选中文件快速切换前 9 个标签。
+- `Ctrl+Cmd+S`：显示/隐藏左侧文件栏。
+- `Cmd+Option+I`：显示/隐藏右侧 Inspector。
 - `Cmd+Option+0`：恢复默认布局。
-- `Cmd+Shift+E`：导出当前 PNG。
+- `Shift+Cmd+E`：导出当前纯 PNG（不含缩放胶囊、屏幕色条、比例尺或悬停读数）。
 
 ## 已有功能
 
-- 扫描文件夹中的 `.sxm` 文件与 `.dat` 谱图文件，支持按记录时间、修改时间、文件名排序，支持与 `.sxm`、关联 `.dat` 搜索联动；侧栏与缩略图卡片展示物理扫描范围、像素尺寸及关联点谱数量。
-- 网格缩略图（自适应密度 120 / 160 / 220 pt，支持含 `.dat` 混排卡片时的真实二维方向键导航）和单图大图浏览。
-- 标准 File / Edit / View 菜单与可定制的原生紧凑工具栏，窗口标题和控制按钮在顶部同一行显示；工具栏提供全局 STM 预览调色板选择器与聚合缩放预设菜单（Fit、100% 等）。
-- 原生可拖动分栏；窗口变窄时自动收起侧栏，放大后恢复，手动显隐和宽度偏好独立保存。
-- 轻量交互动效：手动侧栏显隐、网格/单图切换、缩略图悬停与选中、标签和谱图面板展开、通知提示使用短过渡；遵循 macOS“减少动态效果”，图像操作与分栏拖动保持实时响应。
-- 内容区支持最小 680×480 点；Single 下方折叠谱图抽屉随可用高度收缩，避免挤占主图；曲线图与直方图画布自适应深浅色模式（Dark/Light Mode），采用 `1-2-5` 科学计数法刻度与网格线，并修正同数目曲线替换或切换焦点时的图例刷新同步。
-- Single 图像渲染与缩略图、工具栏调色板色块、PNG 导出全链路采用显式 **sRGB** 色彩空间；画布与缩略图将 `NaN`/未采样扫描像素呈现为中性细格棋盘底板，清晰区分停扫区域与有效极小值（导出纯 PNG 仍保持不透明原始 sRGB）；右下角自适应 `1-2-5` 比例尺带端线与双层暗色阴影描边，在亮色或反转背景上均清晰可读。
-- 自动在解码阶段对 `:SCAN_DIR: up` 扫描矩阵执行纵向翻转归一化，使物理 `+Y` 方向始终朝上，并与 `.dat` 测量点位坐标保持一致。
-- 自动识别恒高模式下的频偏通道；支持切换 channel、forward/backward、配色及多种非线性/线性处理（`Raw`、`Subtract average`、`Subtract slope`、`Subtract linear fit`、`Differentiate`、`Plane linear fit`），不改写原始 SXM 文件。
-- 按通道类别设置默认配色与处理：
-  - **Topography（`Z` / `Height` / `Topography`）**：默认 **Dusk Violet** + `Plane linear fit`（`Double` 精度全图最小二乘平面拟合扣除）。
-  - **Conductance / Current（`Current`、`dI/dV`、`LI Demod` 等）**：默认 **Dusk Violet** + `Raw`，避免对非高度通道误做平面扣底。
+- **多窗口与实时目录监听**：每个窗口维护独立浏览状态并共享只读矩阵缓存与原子元数据存储；通过 FSEvents（`DatasetFolderWatcher`）监听工作目录 `.sxm`/`.dat` 增删改，经 250 ms×2 稳定性核对与完整性校验后安全增量入库，保留当前选中项与滚动位置，侧栏底部实时展示监听绿点与文件计数；支持通过 `.sxm`/`.dat` 系统 UTI 从 Finder/Dock 直接打开。
+- **原生全高侧栏与卡片网格**：采用 `NSSplitViewController` 通顶侧栏与原生 `List(selection:)` 列表，每条 `.sxm` 附带 `28×28` 实时缩略图与聚焦/失焦对比度适配，支持标签色点、`⌥1–9` 提示、关联 `.dat` 拖拽重绑定、`"Reset to Automatic Association"` 右键恢复及缺失目标提示；主网格卡片支持 120 / 160 / 220 pt 自适应密度、真实二维方向键导航、两行精简物理摘要（`SXMCardSummary`）与 2 pt 选区外环，指针点击零意外滚动跳动。
+- **标准菜单、工具栏与自适应内容区**：顶部集成文件目录标题与文件/监听摘要、单一调色板选择器（含显式 sRGB 色块与 `Current Image` / `All Similar Channels` 作用域单选，与 Inspector 双向同步）以及仅在 Single 模式显示的聚合缩放预设菜单；全内容区采用无偏色中性舞台 `bgStage`，曲线图与直方图画布基于纯 Swift 动态 `NSColor` 自适应 Light / Dark / High Contrast 三种系统外观。
+- **单图浏览与无遮挡科学辅助**：Single 模式切换文件保留缩略图/上一帧防闪白占位，超过 80 ms 才显示轻量进度并带 40 ms 按键连发防抖与 `±1` 预取；支持光标锚定滚轮缩放、双击 Fit/100%、左下角浮动缩放胶囊与右下角 `1-2-5` 比例尺（自动避让）；支持在 Inspector 开关屏幕竖向 `Screen Colorbar` 与默认关闭的底部 `(x, y, z)` 悬停读数条（由 `RenderCoordinator.processedSample` 零额外内存直读）。
+- **科学成像、6 套调色板与物理分类默认规则**：解码阶段对 `:SCAN_DIR: up` 纵向翻转归一化使 `+Y` 朝上；支持通道、Forward/Backward、处理模式（`Raw`、`Subtract average`、`Subtract slope`、`Subtract linear fit`、`Differentiate`、`Plane linear fit`）与跨文件标尺/通道锁定：
+  - **Topography（`Z` / `Height` / `Topography`）**：默认 **Dusk Violet** + `Plane linear fit`（`Double` 精度最小二乘平面扣除）。
+  - **Conductance / Current（`Current`、`dI/dV`、`LI Demod` 等）**：默认 **Dusk Violet** + `Raw`。
   - **AFM / PLL（`Frequency Shift`、`Amplitude`、`Excitation`、`Phase`）**：默认 **Basic gray** + `Raw`。
-  - 可选配色包括 **Dusk Violet**、**Ink Violet**、**Ember** 与 **Basic gray**。
-- 解析 `.dat` 谱图文件的全部数据列，可在右栏按实验类型与列结构组切换并持久化 X/Y 轴、可见性与手动 SXM 关联；图上以彩色实心圆点标示测量位置并与当前聚焦谱图联动。
-- 支持基于安全域书签的数据集标签管理（重命名、删除、拖拽排序、原子元数据存储及导出/预览/安全导入）。
-- 右栏 `Acquisition & File` 提供偏压、Setpoint（含反馈 ON/OFF 徽标）、扫描范围、温度、扫描速度、采集耗时与备注的结构化物理参数卡片及可折叠/可搜索的 `Raw Header`；同时提供 Inspector 风格的 Color Scale 和 Histogram（网格模式下自动折叠为提示条）：`Full` / `1-99%` / `2.5σ` 色阶、`Invert`、bins、支持无极实时拖拽刷新的直方图手柄与纯 PNG 导出（`Cmd+Shift+E`）；色阶输入框支持科学计数法及 `p`、`n`、`u`、`µ`、`m`、`k`、`M`、`G` 等 SI 单位后缀，输入过程中不会被后台状态刷新覆盖。
-- 导出当前配色与处理后的纯 PNG 图，不带标题、坐标轴、scale bar 或色条。
+  - **内置 6 套 257-stop 调色板**：**Dusk Violet**、**Ink Violet**、**Ember**、**Basic gray**、**Gwyddion**、**Coolwarm**。
+- **`.dat` 谱学联动与高对比曲线图**：并发仅读头扫描目录，打开单图按需加载曲线；保留非目标辅助列中的 `NaN` 并在选定 `(X, Y)` 列存在非有限点时准确断线；图上编号圆点（`1…N`）与抽屉图例 1:1 双重编码对应，浅/深画布采用高对比 7 色谱板，并支持鼠标悬停十字准星与最近采样点 `(X, Y)` 实时读数。
+- **3 标签分组 Inspector 与横向 LUT 直方图**：顶部 `[Display | Info | Spectra]` 分组表单在 1280×800 首屏即可直达常用显示控件与横向 ~112 pt LUT 彩色直方图（支持 `Log Y`、`Full | 1–99% | 2.5σ` + 动态 `Custom` 徽标、无极实时拖拽色阶、VoiceOver 无障碍调节手柄、外部只读单位后缀 `ScaleField` 与科学计数法/`p`/`n`/`u`/`µ`/`m`/`k`/`M`/`G` 解析）；`Info` 标签完整保留 `Δf Min` / `Δf Max` 极值卡片、反馈徽标、采集参数卡片与可检索 `Raw Header`。
+- **无损文件与元数据管理**：基于安全域书签的标签管理、原子写入与损坏自动备份恢复、`com.sxmbrowser.dataset-metadata` (v1) 便携元数据导出/预览/导入；删除确认使用窗口 Sheet，通过 `UndoManager` 与 Toast 支持连同标签、手动关联和轴偏好一起撤销恢复；导出纯 PNG（`⇧⌘E`）保持纯净不透明 sRGB 像素，不含任何叠加 UI。
 
 ## 性能策略
 
-- 采用 `SXMBrowserNativeUI` 模块分层与 macOS 14 `@Observable` 细粒度域控制器（`DatasetSessionController`、`ImageViewerController`、`SpectroscopyController`、`ThumbnailPipeline`），配合版本号缓存的 `sortedFiles` 与 `visibleFiles` 派生列表，消除无关视图树广播重绘与单帧重复排序。
-- 扫描文件夹时只读取 `.sxm` header 和通道元数据，不预加载图像矩阵。
-- `.dat` 谱图解析采用 64 MiB 文件上限与 256 KiB 头部预检（在整文件读取前过滤二进制 NUL 与异常大文件），并使用锁保护的共享 `POSIXDateParser` 避免高频分配 `DateFormatter`。
-- 图像、直方图和导出只在需要时按文件读取；`RenderCoordinator.ProcessedPayload` 仅保留处理后显示矩阵与统计量，降低 50% 活动大图矩阵内存占用；大尺寸缩略图（> 2× 目标尺寸）在全矩阵完成处理与自适应色阶计算后再执行支持有限值的箱式下采样，并在 sRGB `CGContext` 中完成线程安全缩放。
-- 缩略图调度采用视口优先的后进先出并发门控（`AsyncLimiter(limit: 4, order: .lifo)`）与多等待者引用计数取消；网格卡片通过 AppKit `InstantClickOverlay` 实现零延迟单击选中与双击进入 Single 视图；批量移入废纸篓操作在后台执行并带并发忙锁保护。
-- 最近使用的数据文件、缩略图与 PNG 渲染结果采用有界缓存，在文件删除或修改时间变化时准确失效。
-- 网格模式下 Color Scale 和 Histogram 不生效，避免拖动色阶时重绘大量缩略图。
-- 直方图色阶拖拽（`Min`/`Max`/`Range`）采用同矩阵原地保帧（不清空当前图像与直方图统计、不闪现加载遮罩）、零延迟单飞合并调度（仅在当前渲染完成时立即续跑最新目标色阶），并结合 `PaletteLookup` O(1) 均匀网格查表着色与 `Gradient` 色条实现无极实时刷新；关闭最后一个窗口即通过 `AppTerminationDelegate` 直接退出应用。
-- 性能基准使用确定性大端 SXM 数据和稀疏 payload，避免依赖用户样例、机器路径或占用约 500 MiB 的实际磁盘空间。
+- **模块分层与瘦身组合根**：`AppModel.swift` 精简为 **572** 行组合根，状态拆入 `@Observable` 域控制器与版本号缓存的派生列表；`SXMBrowserCore` 与 `SXMBrowserAppCore` 保持 0 处 `import AppKit`；`ThumbnailCard` 采用纯值类型 `Equatable` 传参，切选仅重绘前后两张卡片；每窗口独立 `AppModel` 通过 `SharedAppServices` 共享只读缓存与存储。
+- **极速渲染与零拷贝 IO**：`SXMParser` 全程使用 `pread` 文件描述符读取并定向直写，消除两次整图翻转拷贝，通过 `CGDataProvider` 零拷贝生成 `CGImage`；`fastMinMax` 单遍统计加速自动色阶与缩略图，直方图使用 Welford + 分块可取消 Quickselect 计算精确 `p1`/`p99`；着色阶段采用 4,096 项预打包 `[UInt32]` RGBA8888 LUT（正反双表）配合 `Accelerate`（`vDSP`）向量化运算，在 500×512×512 基准中实现首帧中位数 **`4.404 ms`**、缩略图中位数 **`2.196 ms`**。
+- **内存隔离与大文件控制**：`MatrixLoadCache` 将交互主视图缓存（`.primary`，512 MiB 预算）与缩略图读取（`.ephemeral`）隔离，支持异步优先级转发与独立取消；`RenderCoordinator.ProcessedPayload` 仅保留处理后显示矩阵与统计量，使 64 MP 极限文件实测峰值内存稳定在 **`514.94 MiB`**；底部 `(x, y, z)` 悬停读数直接采样已缓存的显示矩阵，零额外内存驻留。
+- **千级目录与并发调度**：目录扫描阶段 `.sxm` 仅读头不加载矩阵，`.dat` 通过 `TaskGroup` 并发仅读头（64 MiB 单文件上限 + 256 KiB 头部预检 + `POSIXDateParser` 复用）并在单图按需通过 `SpectroscopyCurvePipeline` 加载曲线；`associateSpectra` 迁入后台线程并用 `O(1)` 索引替代线性遍历，使 1,000 `.sxm` + 3,000 `.dat` 目录打开与搜索主线程阻塞控制在 **`< 43 ms`**。
+- **视口优先与无极交互**：`ThumbnailPipeline` 采用 LIFO 并发门控（`AsyncLimiter(limit: 4, order: .lifo)`）及按标准化路径精准失效；`InstantClickOverlay` 消除单击延迟；直方图拖拽保持同矩阵原地保帧与零延迟单飞合并调度；关闭最后一个窗口即直接退出应用。
 
 ## 当前限制
 
-- 当前支持 Nanonis 大端序单精度浮点（`FLOAT MSBFIRST`）`.sxm` 扫描文件与 ASCII `.dat` 点谱文件（`.dat` 单文件上限 64 MiB）；暂不支持 `.3ds` 网格谱及整型/小端序 `.sxm` 编码。
-- 原生应用需要 Apple Silicon 与 macOS 14 或更高版本；旧 WebUI/Python 服务已移除。
+- 当前支持 Nanonis 大端序单精度浮点（`FLOAT MSBFIRST`）`.sxm` 扫描文件与 ASCII `.dat` 点谱文件（`.dat` 单文件上限 64 MiB，`.sxm` 最大像素上限 64 MP）；暂不支持 `.3ds` 网格谱及整型/小端序 `.sxm` 编码。
+- 原生应用需要 Apple Silicon 与 macOS 14 或更高版本（任何 macOS 26+ 外观微调均隔离于版本判断内，确保 macOS 14+ 完整兼容）；旧 WebUI/Python 服务已移除。
