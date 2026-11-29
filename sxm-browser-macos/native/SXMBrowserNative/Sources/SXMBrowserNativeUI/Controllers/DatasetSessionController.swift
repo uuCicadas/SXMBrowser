@@ -18,6 +18,7 @@ public final class DatasetSessionController {
     private enum TaskKey {
         static let startup = "startup"
         static let scan = "scan"
+        static let reconcile = "reconcile"
         static let metadataMutation = "metadataMutation"
         static let filenameSearch = "filenameSearch"
         static let toastDismiss = "toastDismiss"
@@ -130,6 +131,7 @@ public final class DatasetSessionController {
             onMenuStateInvalidated?()
         }
     }
+    public internal(set) var watchState: DatasetWatchState = .idle
 
     @ObservationIgnored private var _status = "Choose a folder with .sxm files."
     public var status: String {
@@ -165,21 +167,33 @@ public final class DatasetSessionController {
     public var isMetadataMutationInFlight = false {
         didSet {
             onMenuStateInvalidated?()
+            if !isMetadataMutationInFlight {
+                flushDeferredReconciliationIfNeeded()
+            }
         }
     }
     public var isMetadataTransferInFlight = false {
         didSet {
             onMenuStateInvalidated?()
+            if !isMetadataTransferInFlight {
+                flushDeferredReconciliationIfNeeded()
+            }
         }
     }
     public var isDeletingFiles = false {
         didSet {
             onMenuStateInvalidated?()
+            if !isDeletingFiles {
+                flushDeferredReconciliationIfNeeded()
+            }
         }
     }
     public var metadataImportWorkflow: MetadataImportWorkflow? {
         didSet {
             onMenuStateInvalidated?()
+            if metadataImportWorkflow == nil {
+                flushDeferredReconciliationIfNeeded()
+            }
         }
     }
 
@@ -220,6 +234,18 @@ public final class DatasetSessionController {
             trackedTasks.set(scanTask, forKey: TaskKey.scan)
         }
     }
+    @ObservationIgnored internal var reconcileTask: Task<Void, Never>? {
+        didSet {
+            trackedTasks.set(reconcileTask, forKey: TaskKey.reconcile)
+        }
+    }
+    @ObservationIgnored private var reconcileTaskID: UUID?
+    @ObservationIgnored internal var hasDeferredReconciliation = false
+    @ObservationIgnored private var deferredReconciliationFromWatcher = true
+    @ObservationIgnored internal var suppressedWatcherPaths: Set<String> = []
+    @ObservationIgnored private var suppressionTokensByKey: [String: UUID] = [:]
+    @ObservationIgnored private var knownFileSizesByKey: [String: UInt64] = [:]
+    @ObservationIgnored public let folderWatcher: DatasetFolderWatcher
     @ObservationIgnored internal var metadataMutationTask: Task<Void, Never>? {
         didSet {
             trackedTasks.set(metadataMutationTask, forKey: TaskKey.metadataMutation)
@@ -262,7 +288,9 @@ public final class DatasetSessionController {
         legacyTagMigrator: LegacyTagMigrator? = nil,
         folderBookmarker: any FolderBookmarking = MacOSFolderBookmarker(),
         persistsLastFolder: Bool = true,
-        userDefaults: UserDefaults = .standard
+        userDefaults: UserDefaults = .standard,
+        watcherProbeInterval: Duration = DatasetFolderWatcher.defaultProbeInterval,
+        watcherRequiredStableProbes: Int = DatasetFolderWatcher.defaultRequiredStableProbes
     ) {
         self.metadataStore = metadataStore
         self.legacyTagMigrator = legacyTagMigrator ?? LegacyTagMigrator(metadataStore: metadataStore)
@@ -276,6 +304,11 @@ public final class DatasetSessionController {
             from: userDefaults
         )
         self.recentFolderURLs = Self.loadRecentFolders(from: userDefaults)
+        self.folderWatcher = DatasetFolderWatcher(
+            probeInterval: watcherProbeInterval,
+            requiredStableProbes: watcherRequiredStableProbes
+        )
+        configureFolderWatcher()
     }
 
     deinit {
@@ -714,8 +747,10 @@ public final class DatasetSessionController {
         case .undoLastDeletion:
             if let onUndoLastDeletionRequested {
                 onUndoLastDeletionRequested()
+            } else if let windowUndo = hostWindow?.undoManager {
+                windowUndo.undo()
             } else {
-                hostWindow?.undoManager?.undo()
+                tagAndDeletion?.activeUndoManager?.undo()
             }
         }
     }
@@ -763,7 +798,11 @@ public final class DatasetSessionController {
             lineCount: lineCount
         )
         alert.addButton(withTitle: "OK")
-        alert.runModal()
+        if let hostWindow {
+            alert.beginSheetModal(for: hostWindow) { _ in }
+        } else {
+            alert.runModal()
+        }
     }
 
     public func showScanIssues() {
@@ -786,7 +825,11 @@ public final class DatasetSessionController {
             lineCount: details.count * 2
         )
         alert.addButton(withTitle: "OK")
-        alert.runModal()
+        if let hostWindow {
+            alert.beginSheetModal(for: hostWindow) { _ in }
+        } else {
+            alert.runModal()
+        }
     }
 
     public func revealSelectedFileInFinder() {
@@ -941,6 +984,10 @@ public final class DatasetSessionController {
             )
             return
         }
+        if datasetLoadState == .ready {
+            reconcileFolderChanges(fromWatcher: false)
+            return
+        }
         openFolder(
             folder,
             selecting: selection?.selectedFile?.path,
@@ -1064,6 +1111,18 @@ public final class DatasetSessionController {
         preserveCurrentMode: Bool = false
     ) {
         scanTask?.cancel()
+        reconcileTask?.cancel()
+        reconcileTask = nil
+        reconcileTaskID = nil
+        hasDeferredReconciliation = false
+        deferredReconciliationFromWatcher = true
+        folderWatcher.stop()
+        watchState = .idle
+        suppressedWatcherPaths.removeAll()
+        suppressionTokensByKey.removeAll()
+        knownFileSizesByKey.removeAll()
+        hostWindow?.undoManager?.removeAllActions()
+        tagAndDeletion?.clearUndoHistory()
         metadataTransfer?.cancelMetadataTransfer(clearImportWorkflow: true)
         cancelMetadataMutation()
         viewer?.resetForNewFolder()
@@ -1247,8 +1306,10 @@ public final class DatasetSessionController {
                 var explicitTargetSpectrum: SpectroscopyFile?
                 if let selectedPath {
                     let standardizedTarget = selectedPath.standardizedFileURL
+                    let canonicalTarget = DatasetFolderWatcher.canonicalPathKey(standardizedTarget)
                     if let matchedSpectrum = spectroscopyReport.items.first(where: {
                         $0.path.standardizedFileURL == standardizedTarget
+                            || DatasetFolderWatcher.canonicalPathKey($0.path) == canonicalTarget
                     }) {
                         explicitTargetSpectrum = matchedSpectrum
                         if let parentID = spectroscopy?.spectrumParentIDBySpectrumID[matchedSpectrum.id],
@@ -1279,7 +1340,19 @@ public final class DatasetSessionController {
                     spectroscopy?.reconcileSingleSpectroscopyState()
                 }
                 viewer?.applyDefaultsFromSelection()
+                let initialKnownSizes = try await runDetachedCancellable(priority: .utility) {
+                    Self.collectKnownFileSizes(
+                        sxmFiles: sxmReport.items,
+                        spectra: spectroscopyReport.items
+                    )
+                }
+                guard !Task.isCancelled,
+                      datasetSessionGate.acceptsOpeningResult(sessionID: sessionID) else {
+                    return
+                }
+                knownFileSizesByKey = initialKnownSizes
                 datasetLoadState = .ready
+                startFolderWatcher(for: openedURL)
                 selection?.persistLastSelectedPathIfNeeded(
                     session: activeDatasetSession,
                     userDefaults: userDefaults
@@ -1964,10 +2037,21 @@ public final class DatasetSessionController {
     }
 
     public func tearDown() {
+        folderWatcher.stop()
+        watchState = .idle
+        hasDeferredReconciliation = false
+        deferredReconciliationFromWatcher = true
+        suppressedWatcherPaths.removeAll()
+        suppressionTokensByKey.removeAll()
+        knownFileSizesByKey.removeAll()
+        hostWindow?.undoManager?.removeAllActions()
+        tagAndDeletion?.clearUndoHistory()
         trackedTasks.cancelAll()
         startupTask = nil
         startupRequestID = nil
         scanTask = nil
+        reconcileTask = nil
+        reconcileTaskID = nil
         metadataMutationTask = nil
         metadataMutationID = nil
         filenameSearchTask = nil
@@ -1976,6 +2060,613 @@ public final class DatasetSessionController {
         metadataTransfer?.cancelMetadataTransfer(clearImportWorkflow: false)
         stopSecurityScopedFolderAccess()
         hostWindow = nil
+    }
+
+    // MARK: - Live Folder Watcher & Incremental Reconciliation (X-01)
+
+    private struct ReconcileScanDiff: Sendable {
+        let nextSXMFiles: [SXMMetadata]
+        let nextSpectra: [SpectroscopyFile]
+        let nextKnownSizesByKey: [String: UInt64]
+        let nextScanIssues: [ScanIssue]
+        let removedSXMFiles: [SXMMetadata]
+        let modifiedSXMPaths: [String]
+        let removedSXMPaths: [String]
+        let modifiedDATPaths: [String]
+        let removedDATPaths: [String]
+        let unapprovedCandidateURLs: [URL]
+        let consumedApprovedKeys: [String]
+        let hasChanges: Bool
+    }
+
+    private func configureFolderWatcher() {
+        folderWatcher.onStateChanged = { [weak self] nextState in
+            self?.watchState = nextState
+        }
+        folderWatcher.isPathSuppressed = { [weak self] canonicalKey in
+            self?.suppressedWatcherPaths.contains(canonicalKey) ?? false
+        }
+        folderWatcher.onReconciliationNeeded = { [weak self] _ in
+            self?.reconcileFolderChanges(fromWatcher: true)
+        }
+    }
+
+    private func startFolderWatcher(for folderURL: URL) {
+        let watching = folderWatcher.start(watching: folderURL)
+        watchState = watching ? .watching : .degraded
+    }
+
+    internal func beginSuppressingWatcher(for urls: [URL]) -> [String: UUID] {
+        var tokens: [String: UUID] = [:]
+        for url in urls {
+            let key = DatasetFolderWatcher.canonicalPathKey(url)
+            let token = UUID()
+            suppressionTokensByKey[key] = token
+            suppressedWatcherPaths.insert(key)
+            tokens[key] = token
+        }
+        return tokens
+    }
+
+    internal func endSuppressingWatcher(
+        tokens: [String: UUID],
+        cooldown: Duration = .milliseconds(450)
+    ) {
+        guard !tokens.isEmpty else { return }
+        Task { @MainActor [weak self] in
+            do {
+                try await Task.sleep(for: cooldown)
+            } catch {
+                return
+            }
+            guard let self else { return }
+            for (key, token) in tokens {
+                if self.suppressionTokensByKey[key] == token {
+                    self.suppressionTokensByKey.removeValue(forKey: key)
+                    self.suppressedWatcherPaths.remove(key)
+                }
+            }
+        }
+    }
+
+    internal func recordKnownFileSizes(for urls: [URL]) {
+        for url in urls {
+            if let probe = DatasetFolderWatcher.probeFile(at: url) {
+                knownFileSizesByKey[DatasetFolderWatcher.canonicalPathKey(url)] = probe.fileSize
+            }
+        }
+    }
+
+    internal func removeKnownFileSizes(for urls: [URL]) {
+        for url in urls {
+            knownFileSizesByKey.removeValue(forKey: DatasetFolderWatcher.canonicalPathKey(url))
+        }
+    }
+
+    private func deferReconciliation(fromWatcher: Bool) {
+        if !hasDeferredReconciliation {
+            deferredReconciliationFromWatcher = fromWatcher
+        } else if !fromWatcher {
+            deferredReconciliationFromWatcher = false
+        }
+        hasDeferredReconciliation = true
+    }
+
+    internal func flushDeferredReconciliationIfNeeded() {
+        guard hasDeferredReconciliation,
+              datasetLoadState == .ready,
+              !isMetadataBusy,
+              tagAndDeletion?.activeDeleteOperationID == nil,
+              reconcileTask == nil else {
+            return
+        }
+        let fromWatcher = deferredReconciliationFromWatcher
+        hasDeferredReconciliation = false
+        deferredReconciliationFromWatcher = true
+        Task { @MainActor [weak self] in
+            self?.reconcileFolderChanges(fromWatcher: fromWatcher)
+        }
+    }
+
+    public func reconcileFolderChanges(fromWatcher: Bool = false) {
+        guard datasetLoadState == .ready,
+              let folderURL = folder,
+              let expectedSessionID = currentSessionID else {
+            return
+        }
+        if isMetadataMutationInFlight
+            || isDeletingFiles
+            || tagAndDeletion?.activeDeleteOperationID != nil
+            || isMetadataTransferInFlight
+            || metadataImportWorkflow != nil
+            || reconcileTask != nil {
+            deferReconciliation(fromWatcher: fromWatcher)
+            return
+        }
+
+        let openedURL = folderURL.standardizedFileURL
+        let currentFiles = files
+        let currentSpectra = spectra
+        let currentIssues = scanIssues
+        let knownSizes = knownFileSizesByKey
+        let pendingWatcherKeys = fromWatcher ? folderWatcher.pendingCandidateKeys : []
+        let approvedWatcherKeys = fromWatcher ? folderWatcher.approvedCandidateKeys : []
+        let suppressedKeys = fromWatcher ? suppressedWatcherPaths : []
+        let expectedInventoryRevID = datasetInventoryRevisionID
+        let parser = self.parser
+        let spectroscopyParser = self.spectroscopyParser
+        let taskID = UUID()
+        reconcileTaskID = taskID
+
+        reconcileTask = Task { [weak self] in
+            guard let self else { return }
+            defer {
+                if self.reconcileTaskID == taskID {
+                    self.reconcileTaskID = nil
+                    self.reconcileTask = nil
+                    self.flushDeferredReconciliationIfNeeded()
+                }
+            }
+            do {
+                let diff = try await runDetachedCancellable(priority: .userInitiated) {
+                    try Self.computeFolderReconcileDiff(
+                        folderURL: openedURL,
+                        currentFiles: currentFiles,
+                        currentSpectra: currentSpectra,
+                        currentIssues: currentIssues,
+                        knownSizes: knownSizes,
+                        pendingWatcherKeys: pendingWatcherKeys,
+                        approvedWatcherKeys: approvedWatcherKeys,
+                        suppressedKeys: suppressedKeys,
+                        fromWatcher: fromWatcher,
+                        parser: parser,
+                        spectroscopyParser: spectroscopyParser
+                    )
+                }
+
+                try Task.checkCancellation()
+                guard self.reconcileTaskID == taskID,
+                      self.datasetLoadState == .ready,
+                      self.currentSessionID == expectedSessionID else {
+                    return
+                }
+
+                self.folderWatcher.consumeApproved(canonicalKeys: diff.consumedApprovedKeys)
+                if !diff.unapprovedCandidateURLs.isEmpty {
+                    self.folderWatcher.enqueueCandidateURLs(diff.unapprovedCandidateURLs)
+                }
+                self.knownFileSizesByKey = diff.nextKnownSizesByKey
+
+                let issuesChanged = diff.nextScanIssues != self.scanIssues
+                guard diff.hasChanges || issuesChanged else {
+                    return
+                }
+
+                if self.isMetadataMutationInFlight
+                    || self.isDeletingFiles
+                    || self.tagAndDeletion?.activeDeleteOperationID != nil
+                    || self.isMetadataTransferInFlight
+                    || self.metadataImportWorkflow != nil
+                    || self.datasetInventoryRevisionID != expectedInventoryRevID {
+                    self.deferReconciliation(fromWatcher: fromWatcher)
+                    return
+                }
+
+                var rebuiltSession: ActiveDatasetSession?
+                var manualProjection: ManualSpectrumAssociationProjection?
+                if let currentSession = self.activeDatasetSession {
+                    let pathIndex = try DatasetPathIndex(
+                        folderURL: openedURL,
+                        sxmFiles: diff.nextSXMFiles,
+                        spectroscopyFiles: diff.nextSpectra
+                    )
+                    let updatedSession = try ActiveDatasetSession(
+                        sessionID: currentSession.sessionID,
+                        datasetID: currentSession.datasetID,
+                        folderURL: currentSession.folderURL,
+                        verifiedRecord: currentSession.verifiedRecord,
+                        pathIndex: pathIndex
+                    )
+                    rebuiltSession = updatedSession
+                    manualProjection = ManualSpectrumAssociationProjection(
+                        associations: currentSession.verifiedRecord.manualAssociations,
+                        pathIndex: pathIndex,
+                        availableSXMIDs: Set(diff.nextSXMFiles.map(\.id))
+                    )
+                }
+
+                let associations = try await SpectroscopyController.computeAssociations(
+                    spectra: diff.nextSpectra,
+                    sxmFiles: diff.nextSXMFiles,
+                    manualAssociationProjection: manualProjection,
+                    priority: .userInitiated
+                )
+
+                try Task.checkCancellation()
+                guard self.reconcileTaskID == taskID,
+                      self.datasetLoadState == .ready,
+                      self.currentSessionID == expectedSessionID else {
+                    return
+                }
+                if self.isMetadataMutationInFlight
+                    || self.isDeletingFiles
+                    || self.tagAndDeletion?.activeDeleteOperationID != nil
+                    || self.isMetadataTransferInFlight
+                    || self.metadataImportWorkflow != nil
+                    || self.datasetInventoryRevisionID != expectedInventoryRevID {
+                    self.deferReconciliation(fromWatcher: fromWatcher)
+                    return
+                }
+
+                if let updatedSession = rebuiltSession {
+                    guard self.datasetSessionGate.activate(updatedSession) else {
+                        return
+                    }
+                    self.activeDatasetSession = updatedSession
+                }
+
+                let invalidatedSXMPaths = diff.modifiedSXMPaths + diff.removedSXMPaths
+                for path in invalidatedSXMPaths {
+                    self.viewer?.renderCoordinator.removeMatrixEntries(forStandardizedPath: path)
+                    self.viewer?.removeFrequencyShiftBoundsEntries(forStandardizedPath: path)
+                }
+                if !invalidatedSXMPaths.isEmpty {
+                    self.thumbnails?.invalidate(standardizedPaths: invalidatedSXMPaths)
+                }
+                let invalidatedDATPaths = diff.modifiedDATPaths + diff.removedDATPaths
+                if !invalidatedDATPaths.isEmpty {
+                    self.curvePipeline?.invalidate(standardizedPaths: invalidatedDATPaths)
+                }
+
+                let oldVisibleIDs = self.selection?.visibleIDs ?? []
+                let previousPrimaryID = self.selection?.selectedID
+                self.files = diff.nextSXMFiles
+                self.spectra = diff.nextSpectra
+                self.datasetInventoryRevisionID = UUID()
+                self.scanIssues = diff.nextScanIssues
+                self.spectroscopy?.manualAssociationProjection = manualProjection
+                self.spectroscopy?.restoreHiddenSpectrumVisibility()
+                self.spectroscopy?.applySpectrumAssociations(associations)
+
+                let removedIDs = Set(diff.removedSXMFiles.map(\.id))
+                if let selection = self.selection, !removedIDs.isEmpty {
+                    let selectedIDs = selection.selection.selectedIDs
+                    let anySelectedRemoved = !removedIDs.isDisjoint(with: selectedIDs)
+                        || selection.selection.primaryID.map { removedIDs.contains($0) } == true
+                    if anySelectedRemoved {
+                        var updatedSelection = selection.selection
+                        updatedSelection.reconcileAfterRemoval(
+                            removedIDs: removedIDs,
+                            oldVisibleIDs: oldVisibleIDs,
+                            newVisibleIDs: selection.visibleIDs
+                        )
+                        selection.commitSelection(
+                            updatedSelection,
+                            resetScale: true,
+                            trigger: .pointer
+                        )
+                    }
+                }
+
+                if let selectedPath = self.selection?.selectedFile?.path.standardizedFileURL.path,
+                   self.selection?.selectedID == previousPrimaryID,
+                   diff.modifiedSXMPaths.contains(selectedPath),
+                   self.viewer?.mode == .single {
+                    self.viewer?.refreshSelectedImage(resetScale: false)
+                }
+
+                self.status = "Updated folder: \(diff.nextSXMFiles.count) SXM files, \(diff.nextSpectra.count) spectra."
+            } catch is CancellationError {
+                return
+            } catch {
+                guard !Task.isCancelled,
+                      self.reconcileTaskID == taskID,
+                      self.datasetLoadState == .ready,
+                      self.currentSessionID == expectedSessionID else {
+                    return
+                }
+                self.status = "Folder refresh failed: \(error.localizedDescription)"
+            }
+        }
+    }
+
+    private struct ReconcileTypePassResult<Item: Sendable>: Sendable {
+        let items: [Item]
+        let removedItems: [Item]
+        let knownSizes: [String: UInt64]
+        let seenKeys: Set<String>
+        let reloadedOrHealthyKeys: Set<String>
+        let modifiedPaths: [String]
+        let issues: [ScanIssue]
+        let unapprovedURLs: [URL]
+        let consumedApprovedKeys: [String]
+        let hasChanges: Bool
+    }
+
+    private nonisolated static func reconcileDirectoryEntries<Item: Sendable>(
+        urls: [URL],
+        currentItems: [Item],
+        pathOf: (Item) -> URL,
+        modifiedTimeOf: (Item) -> Date,
+        knownSizes: [String: UInt64],
+        pendingWatcherKeys: Set<String>,
+        approvedWatcherKeys: Set<String>,
+        suppressedKeys: Set<String>,
+        fromWatcher: Bool,
+        loadItem: (URL, Item?) throws -> Item,
+        makeIssue: (URL, Error) -> ScanIssue
+    ) throws -> ReconcileTypePassResult<Item> {
+        var existingByKey: [String: Item] = Dictionary(minimumCapacity: currentItems.count)
+        for item in currentItems {
+            let key = DatasetFolderWatcher.canonicalPathKey(pathOf(item))
+            if existingByKey[key] == nil {
+                existingByKey[key] = item
+            }
+        }
+
+        var nextItems: [Item] = []
+        var nextKnownSizes: [String: UInt64] = [:]
+        var seenKeys: Set<String> = []
+        var reloadedOrHealthyKeys: Set<String> = []
+        var modifiedPaths: [String] = []
+        var issues: [ScanIssue] = []
+        var unapprovedURLs: [URL] = []
+        var consumedApprovedKeys: [String] = []
+        var hasChanges = false
+
+        for url in urls {
+            try Task.checkCancellation()
+            let key = DatasetFolderWatcher.canonicalPathKey(url)
+            seenKeys.insert(key)
+
+            let existing = existingByKey[key]
+            if pendingWatcherKeys.contains(key) || suppressedKeys.contains(key) {
+                if let existing {
+                    nextItems.append(existing)
+                    if let size = knownSizes[key] { nextKnownSizes[key] = size }
+                }
+                continue
+            }
+
+            let values = try? url.resourceValues(forKeys: [.contentModificationDateKey, .fileSizeKey])
+            let diskModifiedTime = values?.contentModificationDate ?? Date.distantPast
+            let diskSize = values?.fileSize.map(UInt64.init)
+
+            if let existing {
+                let sizeMatches = knownSizes[key].map { diskSize == $0 } ?? true
+                if modifiedTimeOf(existing) == diskModifiedTime && sizeMatches {
+                    nextItems.append(existing)
+                    if let diskSize { nextKnownSizes[key] = diskSize }
+                    reloadedOrHealthyKeys.insert(key)
+                    continue
+                }
+            }
+
+            if fromWatcher && !approvedWatcherKeys.contains(key) {
+                unapprovedURLs.append(url)
+                if let existing {
+                    nextItems.append(existing)
+                    if let size = knownSizes[key] { nextKnownSizes[key] = size }
+                }
+                continue
+            }
+
+            do {
+                let loaded = try loadItem(url, existing)
+                nextItems.append(loaded)
+                if let diskSize { nextKnownSizes[key] = diskSize }
+                reloadedOrHealthyKeys.insert(key)
+                if existing != nil {
+                    modifiedPaths.append(url.standardizedFileURL.path)
+                }
+                if approvedWatcherKeys.contains(key) {
+                    consumedApprovedKeys.append(key)
+                }
+                hasChanges = true
+            } catch let error as CancellationError {
+                throw error
+            } catch {
+                if fromWatcher {
+                    unapprovedURLs.append(url)
+                    if let existing {
+                        nextItems.append(existing)
+                        if let size = knownSizes[key] { nextKnownSizes[key] = size }
+                    }
+                } else {
+                    issues.append(makeIssue(url, error))
+                    reloadedOrHealthyKeys.insert(key)
+                    if existing != nil {
+                        modifiedPaths.append(url.standardizedFileURL.path)
+                        hasChanges = true
+                    }
+                }
+            }
+        }
+
+        let removedItems = currentItems.filter {
+            !seenKeys.contains(DatasetFolderWatcher.canonicalPathKey(pathOf($0)))
+        }
+        if !removedItems.isEmpty {
+            hasChanges = true
+        }
+
+        return ReconcileTypePassResult(
+            items: nextItems,
+            removedItems: removedItems,
+            knownSizes: nextKnownSizes,
+            seenKeys: seenKeys,
+            reloadedOrHealthyKeys: reloadedOrHealthyKeys,
+            modifiedPaths: modifiedPaths,
+            issues: issues,
+            unapprovedURLs: unapprovedURLs,
+            consumedApprovedKeys: consumedApprovedKeys,
+            hasChanges: hasChanges
+        )
+    }
+
+    private nonisolated static func computeFolderReconcileDiff(
+        folderURL: URL,
+        currentFiles: [SXMMetadata],
+        currentSpectra: [SpectroscopyFile],
+        currentIssues: [ScanIssue],
+        knownSizes: [String: UInt64],
+        pendingWatcherKeys: Set<String>,
+        approvedWatcherKeys: Set<String>,
+        suppressedKeys: Set<String>,
+        fromWatcher: Bool,
+        parser: SXMParser,
+        spectroscopyParser: SpectroscopyParser
+    ) throws -> ReconcileScanDiff {
+        try Task.checkCancellation()
+        let directoryURLs = try FileManager.default.contentsOfDirectory(
+            at: folderURL,
+            includingPropertiesForKeys: [.contentModificationDateKey, .fileSizeKey, .isRegularFileKey, .isDirectoryKey],
+            options: [.skipsHiddenFiles]
+        )
+
+        var diskSXMURLs: [URL] = []
+        var diskDATURLs: [URL] = []
+        for url in directoryURLs {
+            let values = try? url.resourceValues(forKeys: [.isDirectoryKey])
+            if values?.isDirectory == true { continue }
+            switch url.pathExtension.lowercased() {
+            case "sxm":
+                diskSXMURLs.append(url.standardizedFileURL)
+            case "dat":
+                diskDATURLs.append(url.standardizedFileURL)
+            default:
+                continue
+            }
+        }
+        diskSXMURLs.sort(by: SXMScanPathOrdering.orderedBefore)
+        diskDATURLs.sort(by: SXMScanPathOrdering.orderedBefore)
+
+        let sxmPass = try reconcileDirectoryEntries(
+            urls: diskSXMURLs,
+            currentItems: currentFiles,
+            pathOf: \.path,
+            modifiedTimeOf: \.modifiedTime,
+            knownSizes: knownSizes,
+            pendingWatcherKeys: pendingWatcherKeys,
+            approvedWatcherKeys: approvedWatcherKeys,
+            suppressedKeys: suppressedKeys,
+            fromWatcher: fromWatcher,
+            loadItem: { url, existing in
+                if fromWatcher { try parser.validateCompleteness(url) }
+                let loaded = try parser.loadMetadata(url)
+                guard let existing else { return loaded }
+                return SXMMetadata(
+                    id: existing.id,
+                    path: loaded.path,
+                    filename: loaded.filename,
+                    header: loaded.header,
+                    recordedTime: loaded.recordedTime,
+                    modifiedTime: loaded.modifiedTime,
+                    pixels: loaded.pixels,
+                    scanRange: loaded.scanRange,
+                    scanOffset: loaded.scanOffset,
+                    scanAngle: loaded.scanAngle,
+                    scanDir: loaded.scanDir,
+                    zControllerOn: loaded.zControllerOn,
+                    channels: loaded.channels,
+                    defaultChannel: loaded.defaultChannel
+                )
+            },
+            makeIssue: { url, error in
+                ScanIssue(file: url, stage: .sxmMetadata, reason: error.localizedDescription)
+            }
+        )
+
+        let datPass = try reconcileDirectoryEntries(
+            urls: diskDATURLs,
+            currentItems: currentSpectra,
+            pathOf: \.path,
+            modifiedTimeOf: \.modifiedTime,
+            knownSizes: knownSizes,
+            pendingWatcherKeys: pendingWatcherKeys,
+            approvedWatcherKeys: approvedWatcherKeys,
+            suppressedKeys: suppressedKeys,
+            fromWatcher: fromWatcher,
+            loadItem: { url, existing in
+                let loaded = try spectroscopyParser.loadHeader(url)
+                guard let existing else { return loaded }
+                return SpectroscopyFile(
+                    id: existing.id,
+                    path: loaded.path,
+                    filename: loaded.filename,
+                    kind: loaded.kind,
+                    experiment: loaded.experiment,
+                    experimentIdentity: loaded.experimentIdentity,
+                    modifiedTime: loaded.modifiedTime,
+                    savedTime: loaded.savedTime,
+                    position: loaded.position,
+                    xLabel: loaded.xLabel,
+                    yLabel: loaded.yLabel,
+                    colorIndex: loaded.colorIndex,
+                    curve: loaded.curve
+                )
+            },
+            makeIssue: { url, error in
+                let badLineCount: Int?
+                if case .insufficientValidRows(_, _, let count) = error as? SpectroscopyParserError {
+                    badLineCount = count
+                } else {
+                    badLineCount = nil
+                }
+                return ScanIssue(
+                    file: url,
+                    stage: .spectroscopyFile,
+                    reason: error.localizedDescription,
+                    badLineCount: badLineCount
+                )
+            }
+        )
+
+        var mergedKnownSizes = sxmPass.knownSizes
+        for (key, size) in datPass.knownSizes {
+            mergedKnownSizes[key] = size
+        }
+
+        let survivingDiskKeys = sxmPass.seenKeys.union(datPass.seenKeys)
+        let reloadedOrHealthyKeys = sxmPass.reloadedOrHealthyKeys.union(datPass.reloadedOrHealthyKeys)
+        let retainedIssues = currentIssues.filter { issue in
+            let key = DatasetFolderWatcher.canonicalPathKey(issue.file)
+            return survivingDiskKeys.contains(key) && !reloadedOrHealthyKeys.contains(key)
+        }
+        let nextScanIssues = retainedIssues + sxmPass.issues + datPass.issues
+
+        return ReconcileScanDiff(
+            nextSXMFiles: sxmPass.items,
+            nextSpectra: datPass.items,
+            nextKnownSizesByKey: mergedKnownSizes,
+            nextScanIssues: nextScanIssues,
+            removedSXMFiles: sxmPass.removedItems,
+            modifiedSXMPaths: sxmPass.modifiedPaths,
+            removedSXMPaths: sxmPass.removedItems.map { $0.path.standardizedFileURL.path },
+            modifiedDATPaths: datPass.modifiedPaths,
+            removedDATPaths: datPass.removedItems.map { $0.path.standardizedFileURL.path },
+            unapprovedCandidateURLs: sxmPass.unapprovedURLs + datPass.unapprovedURLs,
+            consumedApprovedKeys: sxmPass.consumedApprovedKeys + datPass.consumedApprovedKeys,
+            hasChanges: sxmPass.hasChanges || datPass.hasChanges
+        )
+    }
+
+    private nonisolated static func collectKnownFileSizes(
+        sxmFiles: [SXMMetadata],
+        spectra: [SpectroscopyFile]
+    ) -> [String: UInt64] {
+        var sizes: [String: UInt64] = Dictionary(minimumCapacity: sxmFiles.count + spectra.count)
+        for file in sxmFiles {
+            if let probe = DatasetFolderWatcher.probeFile(at: file.path) {
+                sizes[DatasetFolderWatcher.canonicalPathKey(file.path)] = probe.fileSize
+            }
+        }
+        for spectrum in spectra {
+            if let probe = DatasetFolderWatcher.probeFile(at: spectrum.path) {
+                sizes[DatasetFolderWatcher.canonicalPathKey(spectrum.path)] = probe.fileSize
+            }
+        }
+        return sizes
     }
 
     internal func createFolderBookmark(for folderURL: URL) async throws -> Data? {
