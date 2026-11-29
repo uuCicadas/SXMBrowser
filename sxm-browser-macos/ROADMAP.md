@@ -1,7 +1,7 @@
 # SXM Browser 项目进展评估与演进规划报告
 
-当前基准：`main` 分支（`v2.6.1`，Build 98，已完成原生 UI 全面美化、Dark/Light 科研绘图适配、AFM `Δf` 原始极值视窗、DAT 重复列名修复与双端同步）。  
-实测验证：全量 **322 项自动化测试通过**（[`SXMBrowserCoreTests`](native/SXMBrowserNative/Tests/SXMBrowserCoreTests) 70 项 + [`SXMBrowserAppCoreTests`](native/SXMBrowserNative/Tests/SXMBrowserAppCoreTests) 239 项 + [`SXMBrowserNativeUITests`](native/SXMBrowserNative/Tests/SXMBrowserNativeUITests) 13 项），标准样例（6 个 `.sxm` + 18 个 `.dat`，0 问题）[`SXMBrowserSmoke`](native/SXMBrowserNative/Sources/SXMBrowserSmoke/main.swift#L1-L473) 契约校验与 500×512×512 性能门禁（中位数 `scan 28.049 ms / image 20.741 ms / thumbnail 21.570 ms`）全部通过。
+当前版本：**`v3.0.0`**（Build 99，工作分支 `feat/v3.0.0`；已完成 M1–M4 数据可靠性底座、渲染与 IO 性能引擎、多窗口架构与系统集成、纯 Swift 动态原生 UI 全面重构）。  
+实测验证（来自 [`design/v3.0-plan.md`](design/v3.0-plan.md) M2–M4 基线记录）：**≥ 450 项自动化测试通过**（M4 基线 **450/450** 全绿：[`SXMBrowserCoreTests`](native/SXMBrowserNative/Tests/SXMBrowserCoreTests) 87 项 + [`SXMBrowserAppCoreTests`](native/SXMBrowserNative/Tests/SXMBrowserAppCoreTests) 267 项 + [`SXMBrowserNativeUITests`](native/SXMBrowserNative/Tests/SXMBrowserNativeUITests) 96 项，M5 回归测试持续扩充并待封版验证）；512² 首帧渲染中位数 **`4.404 ms`** / 缩略图 **`2.196 ms`**，64 MP 极限文件峰值内存 **`514.94 MiB`**，1,000 `.sxm` + 3,000 `.dat` 目录主线程阻塞 **`< 43 ms`**，[`AppModel.swift`](native/SXMBrowserNative/Sources/SXMBrowserNativeUI/Controllers/AppModel.swift) 精简至 **`572` 行**（`< 600` 行），[`SXMBrowserSmoke`](native/SXMBrowserNative/Sources/SXMBrowserSmoke/main.swift) 标准样例（6 个 `.sxm` + 18 个 `.dat`，0 问题）与 6/6 调色板全部通过。
 
 ---
 
@@ -42,39 +42,42 @@ flowchart LR
 
 ### 2.1 当前总体架构基线
 
-项目已稳定运行于 **纯原生 macOS 14+ 架构（Swift 6.0 + SwiftUI/AppKit + CoreAnimation + `@Observable`）**，Swift 源码与自动化测试总计 **41,517 行**（涵盖 4 个核心模块、2 个验收工具与 57 个测试文件 / 322 项测试）：
+项目已稳定运行于 **纯原生 macOS 14+ 架构（Swift 6.0 + SwiftUI/AppKit + CoreAnimation + Accelerate + `@Observable`）**，Swift 源码总计 **86 个文件 / 40,788 行**（涵盖 4 个核心模块与 2 个验收工具，另有 3 个自动化测试目标、M4 基线 450 项测试）：
 
 ```mermaid
 flowchart TD
-    subgraph AppLayer["SXMBrowserNative (Executable Target, 1 文件, 177 LOC)"]
-        AppEntry["SXMBrowserNativeApp.swift (@main 入口 / 菜单 / 快捷键 / AppTerminationDelegate)"]
+    subgraph AppLayer["SXMBrowserNative (Executable Target, 1 文件, 320 LOC)"]
+        AppEntry["SXMBrowserNativeApp.swift (@main 入口 / 多窗 WindowGroup / @FocusedValue 菜单 / AppTerminationDelegate)"]
     end
 
-    subgraph UILayer["SXMBrowserNativeUI (Library Target, 31 文件, 12.9k LOC + 7 测试文件)"]
-        AppModel["AppModel + Extensions (组合编排与文件操作)"]
+    subgraph UILayer["SXMBrowserNativeUI (Library Target, 33 文件, 23,115 LOC)"]
+        AppModel["AppModel.swift (572 LOC 组合根) + SharedAppServices (每窗独立实例)"]
         Controllers["@Observable 域控制器
-        DatasetSession / ImageViewer / Spectroscopy / ThumbnailPipeline"]
+        DatasetSession / Selection / ImageViewer / Spectroscopy / TagAndDeletion
+        DatasetMetadataTransfer / ThumbnailPipeline / SpectroscopyCurvePipeline / DatasetFolderWatcher"]
         Views["Views/ 按域模块化视图
-        Root (AppTheme / MissingDataBackdrop) / Sidebar / Grid / Inspector / SingleViewer / Spectroscopy"]
-        Bridges["NativeBrowserSplitView / InstantClickOverlay / LayerImageView / ScreenScaleBar"]
+        Root (纯 Swift 动态 AppTheme / bgStage) / Sidebar (全高 List) / Grid (SXMCardSummary)
+        Inspector (3 标签 .grouped + 横向 LUT 直方图) / SingleViewer (滚轮缩放 / 屏幕色条 / 悬停读数) / Spectroscopy"]
+        Bridges["NativeBrowserSplitView (allowsFullHeightLayout) / InstantClickOverlay / LayerImageView / ScreenScaleBar"]
     end
 
-    subgraph AppCoreLayer["SXMBrowserAppCore (Library Target, 41 模块, 10.4k LOC + 39 测试文件)"]
-        RenderCoord["RenderCoordinator + RenderRequestGate (单飞渲染与防串图)"]
-        Cache["MatrixLoadCache + ByteLRUCache + AsyncLimiter (LIFO 门控与缓存)"]
-        MetaStore["DatasetMetadataStore + Transfer + ImportPlanner (原子持久化与导入)"]
-        DomainState["SelectionState / ScanCoordinateTransform / ViewerTransform / SpectroscopyPresentation / ScientificPlotTicks / InspectorMetadata / AdaptiveGridNavigation"]
+    subgraph AppCoreLayer["SXMBrowserAppCore (Library Target, 41 文件, 11,947 LOC, 0 AppKit)"]
+        RenderCoord["RenderCoordinator (单飞渲染 + processedSample 零拷贝采样) + RequestGate"]
+        Cache["MatrixLoadCache (.primary / .ephemeral 隔离 & 优先级转发) + ByteLRUCache + AsyncLimiter"]
+        MetaStore["DatasetMetadataStore (mtime/size 缓存 + NSFileCoordinator + 损坏重建) + Transfer + ImportPlanner"]
+        DomainState["SelectionState / ScanCoordinateTransform / ViewerTransform / SpectroscopyPresentation
+        ScientificPlotTicks / InspectorMetadata (SXMCardSummary + Δf) / ManualSpectrumAssociations / BrowserKeyboardRouting"]
     end
 
-    subgraph CoreLayer["SXMBrowserCore (Core Target, 9 模块, 3.0k LOC + 11 测试文件)"]
-        Parsers["SXMParser (.sxm) + SpectroscopyParser (.dat) + POSIXDateParser"]
-        Renderer["SXMRenderer (平面/逐行拟合 / Welford 统计 / 箱式下采样 / sRGB 与透明 NaN 着色)"]
-        Palettes["PaletteStore + PaletteLookup + palettes.json (4 套 257-stop OKLCh 监看调色板)"]
+    subgraph CoreLayer["SXMBrowserCore (Core Target, 9 文件, 4,124 LOC, 0 AppKit)"]
+        Parsers["SXMParser (pread 零拷贝 + O(n) 增量扫头) + SpectroscopyParser (TaskGroup 读头) + POSIXDateParser"]
+        Renderer["SXMRenderer (fastMinMax / Quickselect / 4096 LUT + vDSP 着色 / 零拷贝 CGDataProvider)"]
+        Palettes["PaletteStore + PaletteLookup + palettes.json (6 套 257-stop 调色板：新增 Gwyddion / Coolwarm)"]
     end
 
     subgraph Tooling["质量门禁与发布脚本 (scripts/)"]
-        Smoke["SXMBrowserSmoke (标准样例契约)"]
-        Bench["SXMBrowserBenchmark (500x512x512 性能门禁)"]
+        Smoke["SXMBrowserSmoke (513 LOC, 标准样例契约)"]
+        Bench["SXMBrowserBenchmark (769 LOC, 500x512x512 性能门禁)"]
         Checkpoints["version / backup / milestone / clean_builds (事务级备份与清理)"]
     end
 
@@ -97,11 +100,11 @@ flowchart TD
 ```
 
 **已沉淀的核心技术资产**：
-- **数值精度保障**：[`planeLinearFit`](native/SXMBrowserNative/Sources/SXMBrowserCore/SXMRender.swift) 与 [`lineLinearFit`](native/SXMBrowserNative/Sources/SXMBrowserCore/SXMRender.swift) 采用坐标归一化与 `Double` 中心化正规方程求解，保留大压电偏置下皮米级原子台阶残差；`statistics` 基于 Welford 在线算法复用统计量。
-- **异步防串图与原子存储**：[`RenderCoordinator`](native/SXMBrowserNative/Sources/SXMBrowserAppCore/RenderCoordinator.swift) + [`RenderRequestGate`](native/SXMBrowserNative/Sources/SXMBrowserAppCore/RenderRequestGate.swift) 严格拦截跨数据集/跨文件迟到帧；[`DatasetMetadataStore`](native/SXMBrowserNative/Sources/SXMBrowserAppCore/DatasetMetadataStore.swift) 具备原子写、逐字节读回校验与损坏文件保护。
-- **高辨识度科学监看色标**：在 OKLab/OKLCh 感知均匀空间构建并用 SHA-256 指纹锁死 4 套 257-stop 监看调色板（`Dusk Violet`、`Ink Violet`、`Ember`、`Basic gray`）。
-- **细粒度 `@Observable` 响应式编排**：[`SXMBrowserNativeUI`](native/SXMBrowserNative/Sources/SXMBrowserNativeUI/Controllers/AppModel.swift) 通过域控制器隔离状态更新、版本化缓存派生列表、`InstantClickOverlay` 零延迟派发与 LIFO 视口优先缩略图限流，支撑千级文件目录流畅交互。
-- **深浅色科研绘图与结构化参数视窗（`v2.6.0`）**：[`ScientificPlotTicks`](native/SXMBrowserNative/Sources/SXMBrowserAppCore/ScientificPlotTicks.swift) 计算 `1-2-5` 刻度与紧凑科学标签，配合 [`AppTheme`](native/SXMBrowserNative/Sources/SXMBrowserNativeUI/Views/Root/AppTheme.swift) 与 `MissingDataBackdrop` 在单图/缩略图清晰呈现 `NaN` 停扫底板；[`InspectorMetadataPresentation`](native/SXMBrowserNative/Sources/SXMBrowserAppCore/InspectorMetadata.swift) 结构化解析偏压、反馈状态、Setpoint、扫描速度与可检索 `Raw Header`，并由 [`AdaptiveGridNavigation`](native/SXMBrowserNative/Sources/SXMBrowserAppCore/AdaptiveGridLayout.swift) 保障 `.sxm`/`.dat` 混排网格的真实二维方向键导航。
+- **数值与采样可靠性**：[`planeLinearFit`](native/SXMBrowserNative/Sources/SXMBrowserCore/SXMRender.swift) 与 [`lineLinearFit`](native/SXMBrowserNative/Sources/SXMBrowserCore/SXMRender.swift) 采用坐标归一化与 `Double` 中心化正规方程求解，保留皮米级原子台阶残差；`SXMParser` 全程基于 `pread` 文件描述符读取（严禁 `mmap`），配合 `O(n)` 增量 `[0x1a, 0x04]` 扫头与 UTF-8/ISO-Latin1 解码；`.dat` 解析在非目标辅助列允许 `Double.nan` 并在绘图阶段按 `(X, Y)` 断线重提。
+- **极速渲染与缓存管线**：`fastMinMax` + Welford/分块可取消 Quickselect、4,096 项预打包 RGBA8888 LUT (`PaletteLookup`) + `Accelerate` (`vDSP`) 向量化着色、零拷贝 `CGDataProvider` 出图；`MatrixLoadCache` 隔离 `.primary`（512 MiB 主视图 LRU）与 `.ephemeral`（缩略图）预算并实现调用者优先级转发；`TaskGroup` 并发仅读 `.dat` 头与按需 `SpectroscopyCurvePipeline` 支撑千级目录流畅打开。
+- **6 套 257-stop 科学监看色标**：保留 `Dusk Violet`（STM 默认）、`Ink Violet`、`Ember` 与 `Basic gray`（AFM/`Δf` 默认），并新增 257-stop `Gwyddion` 与发散色带 `Coolwarm`，支持单图或同类通道作用域实时切换。
+- **多窗口隔离与系统集成**：每窗口独立 [`AppModel`](native/SXMBrowserNative/Sources/SXMBrowserNativeUI/Controllers/AppModel.swift)（`572` LOC）+ `SharedAppServices` 共享缓存与 [`DatasetMetadataStore`](native/SXMBrowserNative/Sources/SXMBrowserAppCore/DatasetMetadataStore.swift)（带 `(mtime, fileSize)` 缓存、`NSFileCoordinator` 保护及损坏备份重建）；支持 `.sxm`/`.dat` UTI 与 `application(_:open:)` 冷启动缓冲、FSEvents [`DatasetFolderWatcher`](native/SXMBrowserNative/Sources/SXMBrowserNativeUI/Controllers/DatasetFolderWatcher.swift)（250 ms×2 稳定性与半写保护）、Sheet 删图确认与 `UndoManager`/Toast 无损还原、跨文件标尺锁定（`⌘L`）及 `⌥1–9` 快捷打标。
+- **纯 Swift 动态设计系统与原生 UI**：纯 Swift `NSColor(name:dynamicProvider:)` 动态令牌适配 Light / Dark / High Contrast，统一中性舞台 `bgStage`，全高 `NSSplitViewController` 原生 `List(selection:)` 侧栏（`28×28` 缩略图与实时监听状态栏）、3 标签分组 Inspector（保留 `Δf Min/Max`）、横向 LUT 直方图（`Log Y` + VoiceOver 手柄）、光标锚定滚轮缩放、可选屏幕色条与默认关闭的 `(x, y, z)` 悬停读数条（由 `RenderCoordinator.processedSample` 零额外内存直读，绝不污染纯 PNG 导出）。
 
 ### 2.2 阶段零（`v2.4.1`–`v2.4.2`）已完成项目清单
 
@@ -113,7 +116,7 @@ flowchart TD
 | **D2 (P0)** | 数据可靠性 | **物理通道分类与默认处理校准**：[`SXMModels.swift`](native/SXMBrowserNative/Sources/SXMBrowserCore/SXMModels.swift) 细分为 `.topography` / `.conductanceOrCurrent` / `.afm`，仅形貌高度通道（`Z` / `Height` / `Topography`）默认 `.planeLinear`，电导/电流与 AFM 保持 `.raw`，消除人为梯度伪影 | `v2.4.1` (Build 92) |
 | **D3 (P0)** | 可靠性 / 性能 | **全链路显式 sRGB 与线程安全缩略图缩放**：[`SXMRender.swift`](native/SXMBrowserNative/Sources/SXMBrowserCore/SXMRender.swift) 统一绑定 `CGColorSpace.sRGB`，PNG 直出 `NSBitmapImageRep(cgImage:)`；移除后台 `NSImage.lockFocus()`，改为有限值箱式下采样 `downsampleMatrix` + `CGContext` 缩放 | `v2.4.1` (Build 92) |
 | **D4 (P0)** | UI 交互 | **`ScaleField` 缓冲输入与 SI 工程后缀解析**：[`InspectorView.swift`](native/SXMBrowserNative/Sources/SXMBrowserNativeUI/Views/Inspector/InspectorView.swift) 采用 `@FocusState` + `draftText` 隔离输入态，提交/失焦时通过 [`SpectroscopyParser.swift`](native/SXMBrowserNative/Sources/SXMBrowserCore/SpectroscopyParser.swift) `parseEngineeringDouble` 解析 `p`/`n`/`u`/`m` 等后缀与科学计数法 | `v2.4.1` (Build 92) |
-| **D5 (P0)** | UI 交互 | **应用内右键 `Open` 与 `Cmd+A` 焦点分流**：右键 `Open` 改为应用内选中并切至 Single 视图；[`AppModel+TagsAndDeletion.swift`](native/SXMBrowserNative/Sources/SXMBrowserNativeUI/Controllers/AppModel+TagsAndDeletion.swift) `selectAll` 识别 `NSText` 第一响应者优先全选输入框文本 | `v2.4.1` (Build 92) |
+| **D5 (P0)** | UI 交互 | **应用内右键 `Open` 与 `Cmd+A` 焦点分流**：右键 `Open` 改为应用内选中并切至 Single 视图；原 `AppModel+TagsAndDeletion.swift`（现 [`TagAndDeletionController.swift`](native/SXMBrowserNative/Sources/SXMBrowserNativeUI/Controllers/TagAndDeletionController.swift)）`selectAll` 识别 `NSText` 第一响应者优先全选输入框文本 | `v2.4.1` (Build 92) |
 | **D6 局部** | 性能优化 | **空搜索词短路优化**：[`DatasetSessionController.swift`](native/SXMBrowserNative/Sources/SXMBrowserNativeUI/Controllers/DatasetSessionController.swift) 在搜索词为空时直接返回候选集，消除无搜索时的 `O(F × S)` 谱图关联遍历 | `v2.4.1` (Build 92) |
 | **D7 局部 (P1)** | 性能 / 并发 | **`AsyncLimiter` 取消安全与缩略图失效完善**：重构 [`AsyncLimiter.swift`](native/SXMBrowserNative/Sources/SXMBrowserAppCore/AsyncLimiter.swift) 消除取消早于入队的挂起竞态；[`ThumbnailPipeline.swift`](native/SXMBrowserNative/Sources/SXMBrowserNativeUI/Controllers/ThumbnailPipeline.swift) 支持多等待者引用计数取消传播及 `modifiedTime` 缓存键失效 | `v2.4.1` (Build 92) |
 | **D8 (P1)** | 可靠性 / 性能 | **`.dat` 大文件/二进制护栏与日期解析缓存**：[`SpectroscopyParser.swift`](native/SXMBrowserNative/Sources/SXMBrowserCore/SpectroscopyParser.swift) 增加 64 MiB 上限与 256 KiB 头部预检（拦截二进制 NUL 与无 `[DATA]` 文件）；新增锁保护的 [`POSIXDateParser.swift`](native/SXMBrowserNative/Sources/SXMBrowserCore/POSIXDateParser.swift) 复用 `DateFormatter` | `v2.4.1` (Build 92) |
@@ -129,7 +132,7 @@ flowchart TD
 | :--- | :--- | :--- | :--- |
 | **D9** | 性能 / 瘦身 | **清退死代码并减少 50% 活动大图矩阵内存**：移除 [`RenderCoordinator.swift`](native/SXMBrowserNative/Sources/SXMBrowserAppCore/RenderCoordinator.swift) 中 `ProcessedPayload.source` 与 `ProbePixelValues`，删除废弃文件 `ProbeReading.swift`、`ResponsivePaneLayout.swift` 及残留 `probeReading` / `manuallyAssignedSXMIDBySpectrumID` / `manualTargetPathByDATPath` 状态；抽出 [`ScanCoordinateTransform.swift`](native/SXMBrowserNative/Sources/SXMBrowserAppCore/ScanCoordinateTransform.swift) 专职服务 `.dat` 测量坐标映射 | `v2.5.0` (Build 94) |
 | **D6 & D12** | 架构 / 性能 | **模块拆分、`@Observable` 域控制器与派生列表缓存**：通过 [`Package.swift`](native/SXMBrowserNative/Package.swift) 将 UI 编排拆入 `SXMBrowserNativeUI`（保留极薄 `@main` 入口 [`SXMBrowserNativeApp.swift`](native/SXMBrowserNative/Sources/SXMBrowserNative/SXMBrowserNativeApp.swift)）并新增 `@MainActor` 测试目标 [`SXMBrowserNativeUITests`](native/SXMBrowserNative/Tests/SXMBrowserNativeUITests)；将 `AppModel` 迁移为 macOS 14 `@Observable` 组合 [`DatasetSessionController`](native/SXMBrowserNative/Sources/SXMBrowserNativeUI/Controllers/DatasetSessionController.swift)、[`ImageViewerController`](native/SXMBrowserNative/Sources/SXMBrowserNativeUI/Controllers/ImageViewerController.swift)、[`SpectroscopyController`](native/SXMBrowserNative/Sources/SXMBrowserNativeUI/Controllers/SpectroscopyController.swift) 与 [`ThumbnailPipeline`](native/SXMBrowserNative/Sources/SXMBrowserNativeUI/Controllers/ThumbnailPipeline.swift)；为 `sortedFiles` / `visibleFiles` / `visibleDisplayItems` / `files(forTagID:)` 建立版本号驱动 O(1) 缓存；将原 `Views.swift` 拆分为 `Views/{Root,Sidebar,Grid,Inspector,SingleViewer,Spectroscopy}/` 并抽出 `SidebarStatusFooter` | `v2.5.0` (Build 94) |
-| **D7 & D10** | 并发 / 交互 | **视口优先缩略图调度、零延迟单击与后台废纸篓清理**：[`AsyncLimiter.swift`](native/SXMBrowserNative/Sources/SXMBrowserAppCore/AsyncLimiter.swift) 新增 `.lifo` 排队模式并在 [`ThumbnailPipeline.swift`](native/SXMBrowserNative/Sources/SXMBrowserNativeUI/Controllers/ThumbnailPipeline.swift) 启用（`limit: 4, order: .lifo`）；[`ThumbnailCard.swift`](native/SXMBrowserNative/Sources/SXMBrowserNativeUI/Views/Grid/ThumbnailCard.swift) 采用 AppKit [`InstantClickOverlay.swift`](native/SXMBrowserNative/Sources/SXMBrowserNativeUI/Views/Grid/InstantClickOverlay.swift) (`GridCardClickAction.resolve`) 消除双击判定导致的 `~250ms` 单击迟滞；[`AppModel+TagsAndDeletion.swift`](native/SXMBrowserNative/Sources/SXMBrowserNativeUI/Controllers/AppModel+TagsAndDeletion.swift) 将 `FileManager.default.trashItem` 移至后台执行并引入 `isDeletingFiles` 并发忙锁与跨会话防护 | `v2.5.0` (Build 94) |
+| **D7 & D10** | 并发 / 交互 | **视口优先缩略图调度、零延迟单击与后台废纸篓清理**：[`AsyncLimiter.swift`](native/SXMBrowserNative/Sources/SXMBrowserAppCore/AsyncLimiter.swift) 新增 `.lifo` 排队模式并在 [`ThumbnailPipeline.swift`](native/SXMBrowserNative/Sources/SXMBrowserNativeUI/Controllers/ThumbnailPipeline.swift) 启用（`limit: 4, order: .lifo`）；[`ThumbnailCard.swift`](native/SXMBrowserNative/Sources/SXMBrowserNativeUI/Views/Grid/ThumbnailCard.swift) 采用 AppKit [`InstantClickOverlay.swift`](native/SXMBrowserNative/Sources/SXMBrowserNativeUI/Views/Grid/InstantClickOverlay.swift) (`GridCardClickAction.resolve`) 消除双击判定导致的 `~250ms` 单击迟滞；原 `AppModel+TagsAndDeletion.swift`（现 [`TagAndDeletionController.swift`](native/SXMBrowserNative/Sources/SXMBrowserNativeUI/Controllers/TagAndDeletionController.swift)）将 `FileManager.default.trashItem` 移至后台执行并引入 `isDeletingFiles` 并发忙锁与跨会话防护 | `v2.5.0` (Build 94) |
 
 ### 2.4 阶段一收官与阶段二（`v2.5.1`–`v2.6.0`）已完成项目清单
 
@@ -144,32 +147,41 @@ flowchart TD
 | **2D 混排网格导航与图例同步** | [`AdaptiveGridLayout.swift`](native/SXMBrowserNative/Sources/SXMBrowserAppCore/AdaptiveGridLayout.swift) 新增 `AdaptiveGridNavigation.targetFileID` 并接入 `AppModel.moveSelectionForArrow` 保障 `.sxm`/`.dat` 混排网格二维方向键导航；[`SingleSpectroscopyDrawer.swift`](native/SXMBrowserNative/Sources/SXMBrowserNativeUI/Views/SingleViewer/SingleSpectroscopyDrawer.swift) 修复 `SpectroscopyLegend.==` | `v2.6.0` (Build 96) |
 | **分支合入与系统应用同步** | 将 `codex/sxm-ui-2.6` 快进合入 `main` 分支，同步 `README.md` / `ROADMAP.md` 架构行数基线，将签名后的 `2.6.0`（Build 97）安装至 `/Applications/SXM Browser.app` 并保留 `v2.5.1`（Build 95）备份链路 | `v2.6.0` (Build 97) |
 
+### 2.5 阶段三（`v3.0.0` / Build 99，M1–M4 已交付）全量可靠性、性能、多窗口与原生 UI 重构
+
+截至 `v3.0.0` M4（详见 [`design/v3.0-plan.md`](design/v3.0-plan.md)），审查计划中的全部 **46 项优化（`C-01~C-12`、`S-01~S-12`、`U-01~U-17`、`X-01~X-04`）**、遗留项 **D10 / D12** 及 **3 处隐藏缺陷（`H-01~H-03`）** 已完成并经自动化测试验证（M5 负责 `C-13` 补全与封版门禁）：
+
+| 波次 | 核心交付与代码落点 | 实测基线 |
+| :--- | :--- | :--- |
+| **M1 · 数据可靠性底座** | `C-01~C-03`（标签迁移 `.completedWithIssues`、损坏备份重建、辅助列 `NaN` 保留）、`C-10~C-12`（`(mtime, fileSize)` 缓存、`O(n)` 扫头、Core/AppCore 零 `AppKit`）、`S-10`、`U-13`（`AppTheme.formattedSI`）、`U-16`（新增 257-stop `gwyddion`/`coolwarm`，AFM 保留 `Basic gray`）与 `H-01/H-02` | 354/354 测试全绿；Smoke 6/6；0 `AppKit` |
+| **M2 · 渲染与 IO 性能** | `C-04~C-09`（`fastMinMax`/Quickselect、4,096 LUT + `Accelerate` vDSP、`MatrixLoadCache` 优先级转发与 `.primary`/`.ephemeral` 隔离、`pread` 定向直写 + 零拷贝 `CGDataProvider`、`TaskGroup` `.dat` 并发读头 + `SpectroscopyCurvePipeline`）及 `S-02/S-03` | 380/380 全绿；512² 首帧 `4.404 ms` / 缩略图 `2.196 ms`；64 MP `514.94 MiB`；千级目录 `< 43 ms` |
+| **M3 · 架构与系统集成** | `S-01`（零闪白占位 + `>80 ms` 延迟进度 + `±1` 预取）、`S-04~S-09`/`S-11~S-12`（`SelectionController`、`AppModel` `< 600` LOC、每窗独立 `AppModel` + `SharedAppServices`、UTI 关联打开、Sheet 删图与 `UndoManager` 还原、严重度排序横幅）、`U-09`（`⌘C`/`Space`/`Open Recent`/`⇧⌘R`/`⌘R`/`⌘1`/`⌘2`/`⌘[`/`⌘]`/`⌘=`/`⌃⌘S`/`⌥⌘I`）、`X-01~X-04`（FSEvents 监听 + 半写保护、跨文件标尺/通道锁、`⌥1–9` 快捷打标、窗口/数据集恢复）、`D10`（`ManualAssociationRemovalPlan` + 侧栏重置入口）与 `H-03` | 416/416 全绿；`AppModel` 564 行；签名 `.app` 与 Smoke 通过 |
+| **M4 · 设计系统与原生 UI** | `U-01~U-08`、`U-10~U-12`、`U-14~U-15`、`U-17`（纯 Swift 动态 `NSColor`、中性 `bgStage`、零点击跳动、值类型 `ThumbnailCard` + `SXMCardSummary`、全高原生 `List(selection:)` 侧栏 + `28×28` 缩略图、3 标签 `.grouped` Inspector 保留 `Δf Min/Max`、横向 LUT 直方图 + VoiceOver 手柄、统一调色板/作用域菜单、光标锚定滚轮缩放与缩放胶囊、可选屏幕色条与悬停 `(x, y, z)` 读数、1:1 编号谱点/图例与高对比浅/深色曲线及十字准星） | 450/450 全绿（Core 87 / AppCore 267 / UI 96）；`AppModel` 572 行；0 `.xcassets` |
+
 ---
 
 ## 三、现存待优化项盘点（Remaining Debt）
 
-结合“纯粹数据监看器”定位，阶段一完成后代码库中仅余以下待推进至后续版本的功能与体验细节：
-
-| 归属支柱 | 原编号 | 模块 | 现存问题描述 | 处理策略 |
-| :--- | :--- | :--- | :--- | :--- |
-| **数据可靠性** | **D10 / D12** | `SpectroscopyController` / `SXMBrowserNativeApp` | 缺少 UI 入口解除/重置 `.dat` 手动关联（`.missingManualTarget` 状态无处恢复）；`WindowGroup` 共享会话缺乏多窗口隔离 | 在 `v2.7` 实时监听与多窗口迭代中补齐 |
+结合“纯粹数据监看器”定位，前期审查识别的 **D10（`.dat` 手动关联解除/重置入口）** 与 **D12（多窗口独立会话隔离）** 均已在 **`v3.0.0`（Build 99）** M3 中正式闭环：
+- [`ManualSpectrumAssociations.swift`](native/SXMBrowserNative/Sources/SXMBrowserAppCore/ManualSpectrumAssociations.swift) 与 [`SidebarFileLists.swift`](native/SXMBrowserNative/Sources/SXMBrowserNativeUI/Views/Sidebar/SidebarFileLists.swift) 已提供 `"Reset to Automatic Association"` 右键重置及缺失目标提示；
+- [`SharedAppServices.swift`](native/SXMBrowserNative/Sources/SXMBrowserNativeUI/Controllers/SharedAppServices.swift) 与 [`SXMBrowserNativeApp.swift`](native/SXMBrowserNative/Sources/SXMBrowserNative/SXMBrowserNativeApp.swift) 已落地每窗口独立 `AppModel` 实例与共享只读缓存。
 
 > [!NOTE]
-> 以下 `v2.5` UI 交互遗留问题已在 **`v2.6.0` (Build 96)** 中完成交付：自适应深浅色科学绘图与 `1-2-5` 刻度（`ScientificPlotTicks`）、单图与缩略图 `NaN` 未采集区域透明棋盘底板、Inspector 结构化物理采集参数卡片与可检索 `Raw Header`、混排网格真实二维方向键导航（`AdaptiveGridNavigation.targetFileID`），以及 `SpectroscopyLegend.==` 基于 ID 列表与焦点状态的精确刷新同步。
+> `v3.0.0` 当前仅余 Wave M5 收尾工作（`C-13` 补齐 Golden Fixtures 与极限边缘回归测试，并完成 `validate_stage2.command` 封版门禁验收）；原有 P0/P1/D10/UI 设计系统债务已全部清零。
 
 ---
 
 ## 四、后续演进路线图（Roadmap）
 
-摒弃复杂的修图、测量与排版导出包袱后，后续版本聚焦 **“更快、更稳、更好看”** 三阶段递进：
+摒弃复杂的修图、测量与排版导出包袱后，项目按三阶段稳步推进：
 
 ```mermaid
 flowchart LR
-    Done["已完成: v2.4.1 - v2.5.1
-    P0 校准 + 架构瘦身 + @Observable + 无极拖拽"] --> Done2["已完成: v2.6.0 (Build 96–97)
-    UI 全面美化 · 深浅色绘图 · 采集参数卡片 · 2D 网格导航"]
-    Done2 --> Next3["后续方向: v2.7+
-    实时文件夹监听 + 多窗口隔离 + 扩展兼容性"]
+    Done1["已完成: v2.4.1–v2.6.1
+    P0 校准 · 架构瘦身 · Dark/Light 绘图 · Δf 极值"] --> Done2["v3.0.0 (Build 99): M1–M4 已完成
+    可靠性底座 · 4ms 渲染引擎 · 多窗/FSEvents · 纯 Swift 原生 UI"]
+    Done2 --> Next["M5 收尾与未来方向
+    C-13 封版回归验证 · 按需扩展仪器格式只读兼容"]
 ```
 
 ---
@@ -202,7 +214,14 @@ flowchart LR
 - [x] **Inspector 采集参数卡片与可检索 `Raw Header`**：[`InspectorMetadata.swift`](native/SXMBrowserNative/Sources/SXMBrowserAppCore/InspectorMetadata.swift) 结构化解析偏压、反馈状态、Setpoint、温度、扫速、耗时与备注，[`InspectorView.swift`](native/SXMBrowserNative/Sources/SXMBrowserNativeUI/Views/Inspector/InspectorView.swift) 采用 2×3 物理指标卡片、可搜索 `Raw Header` 折叠区及网格模式紧凑提示条。
 - [x] **混排网格二维键盘导航与图例判等修复**：[`AdaptiveGridLayout.swift`](native/SXMBrowserNative/Sources/SXMBrowserAppCore/AdaptiveGridLayout.swift) 新增 `AdaptiveGridNavigation.targetFileID`，[`SingleSpectroscopyDrawer.swift`](native/SXMBrowserNative/Sources/SXMBrowserNativeUI/Views/SingleViewer/SingleSpectroscopyDrawer.swift) 修复 `SpectroscopyLegend.==` 对比可见/全部 ID 与焦点状态。
 
-### 阶段三（后续方向）：实时监听与多窗口/系统集成（规划中）
+### 阶段三：`v3.0.0` 全量可靠性、极致性能、多窗口监听与原生 UI 重构（Build 99，M1–M4 已完成，M5 收尾中）
 
-1. **实验文件夹实时安全监听（Live Folder Watch）与只读兼容性拓展**
-   - 监听工作目录增量变化、半写保护（Write-in-progress Guard）、`Cmd+R` 刷新、通道/色阶锁定，以及按需扩展 `FLOAT LSBFIRST` 与系统 UTI / Quick Look（不在本次 `v2.6.0` 范围内）。
+- [x] **M1 数据可靠性底座与底层契约清理（`C-01~C-03`、`C-10~C-12`、`S-10`、`U-13`、`U-16`、`H-01/H-02`）**：旧标签迁移容错不复活、`metadata-v1.json` 损坏备份重建、辅助列 `Double.nan` 保留、`O(n)` 扫头与 Core/AppCore 零 `AppKit`、统一 `AppTheme.formattedSI`、新增 257-stop `gwyddion` 与 `coolwarm`（AFM/`Δf` 默认保留 `Basic gray`）。
+- [x] **M2 渲染与 IO 性能引擎（`C-04~C-09`、`S-02/S-03`）**：`fastMinMax`/Quickselect、4,096 项 RGBA8888 LUT + `Accelerate` vDSP、`MatrixLoadCache` 优先级转发与 `.primary`/`.ephemeral` 隔离、`pread` 定向直写 + 零拷贝 `CGDataProvider`、`TaskGroup` `.dat` 并发读头 + `SpectroscopyCurvePipeline`、后台谱图关联与按路径缩略图精准失效。
+- [x] **M3 架构瘦身、多窗口与系统集成（`S-01`、`S-04~S-09`、`S-11~S-12`、`U-09`、`X-01~X-04`、`D10`、`H-03`）**：`AppModel.swift` 瘦身至 572 LOC、`SharedAppServices` 每窗独立 `AppModel`、`.sxm`/`.dat` UTI 打开、窗口 Sheet 确认与 `UndoManager` 无损还原废纸篓、FSEvents [`DatasetFolderWatcher`](native/SXMBrowserNative/Sources/SXMBrowserNativeUI/Controllers/DatasetFolderWatcher.swift)（250 ms×2 半写保护与 `⌘R`）、跨文件锁定与 `⌥1–9` 快捷打标、`Copy Image (⌘C)`、`Quick Look (Space)`、`Open Recent` 与侧栏 D10 重置关联。
+- [x] **M4 设计系统与原生 UI 全面重构（`U-01~U-08`、`U-10~U-12`、`U-14~U-15`、`U-17`）**：纯 Swift 动态 `NSColor` 三外观自适应、中性 `bgStage`、零点击跳动、值类型 `ThumbnailCard` 与 `SXMCardSummary`、全高原生 `List(selection:)` 侧栏（`28×28` 缩略图与实时监听底栏）、3 标签 `.grouped` Inspector（完整保留 `Δf Min/Max`）、横向 LUT 直方图（`Log Y` + VoiceOver 手柄）、统一调色板/作用域菜单、光标锚定滚轮缩放与缩放胶囊、屏幕只读色条/悬停 `(x, y, z)` 读数与 1:1 编号高对比谱点/图例及悬停十字准星。
+- [ ] **M5 全量回归与封版收口（`C-13` & Release `v3.0.0` Build 99）**：补齐 Golden Fixtures/边界与 WCAG 三外观回归测试，并完成 `scripts/validate_stage2.command` 门禁与主分支归档封版。
+
+### 后续探索方向（`v3.0.0` 之后）
+
+- 按需评估更多 Nanonis 编码（如小端序/整型 `.sxm` 与 `.3ds` 网格谱只读浏览）与系统 Quick Look 扩展（严格保持只读监看与 Non-Goals 边界）。
