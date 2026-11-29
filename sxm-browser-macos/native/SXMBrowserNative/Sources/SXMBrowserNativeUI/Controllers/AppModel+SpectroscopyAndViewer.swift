@@ -307,9 +307,11 @@ extension AppModel {
     }
 
     public func spectra(for file: SXMMetadata) -> [SpectroscopyFile] {
-        spectra
-            .filter { spectrumParentIDBySpectrumID[$0.id] == file.id }
-            .sorted { $0.filename.localizedStandardCompare($1.filename) == .orderedAscending }
+        if !spectroscopy.spectraByFileID.isEmpty
+            || spectroscopy.spectrumParentIDBySpectrumID.isEmpty {
+            return spectroscopy.spectra(for: file)
+        }
+        return spectroscopy.spectra(for: file, in: spectra)
     }
 
     public func spectraForMarkers(on file: SXMMetadata) -> [SpectroscopyFile] {
@@ -993,7 +995,7 @@ extension AppModel {
             renderCoordinator.discardProcessedData()
         }
         if clearThumbnails {
-            thumbnails.invalidateAll()
+            thumbnails.invalidate(standardizedPath: path)
         }
     }
 
@@ -1028,14 +1030,32 @@ extension AppModel {
         hiddenSpectrumIDs = projection.hiddenDATIDs
     }
 
-    internal func rebuildSpectrumGroups() {
-        let associated = associateSpectra(spectra, with: files)
-        spectrumParentIDBySpectrumID = associated.parents
-        spectrumGroupsByFileID = associated.groups
-        unassociatedSpectrumIDs = associated.unassociated
-        spectroscopy.bumpAssociationRevision()
+    internal func applySpectrumAssociations(_ result: SpectroscopyAssociationResult) {
+        if dataset.associatedDATFilenamesProvider == nil {
+            let spectroscopyController = spectroscopy
+            dataset.associatedDATFilenamesProvider = { [weak spectroscopyController] file in
+                spectroscopyController?.associatedDATFilenamesByFileID[file.id] ?? []
+            }
+        }
+        spectroscopy.applyAssociations(result)
         restoreSpectrumAxisPreferences()
         reconcileSingleSpectroscopyState()
+    }
+
+    internal func rebuildSpectrumGroups() {
+        let associated = (try? SpectroscopyController.computeAssociations(
+            spectra: spectra,
+            sxmFiles: files,
+            manualAssociationProjection: manualAssociationProjection,
+            checkCancellation: false
+        )) ?? SpectroscopyAssociationResult(
+            groupsByFileID: [:],
+            parentIDBySpectrumID: [:],
+            unassociatedSpectrumIDs: Set(spectra.map(\.id)),
+            spectraByFileID: [:],
+            associatedDATFilenamesByFileID: [:]
+        )
+        applySpectrumAssociations(associated)
     }
 
     internal func reconcileSingleSpectroscopyState() {
@@ -1075,58 +1095,23 @@ extension AppModel {
         parents: [SpectroscopyFile.ID: SXMMetadata.ID],
         unassociated: Set<SpectroscopyFile.ID>
     ) {
-        let sxmByTime = sxmFiles.sorted { lhs, rhs in
-            if lhs.modifiedTime == rhs.modifiedTime {
-                return lhs.filename.localizedStandardCompare(rhs.filename) == .orderedAscending
-            }
-            return lhs.modifiedTime < rhs.modifiedTime
-        }
-        let sxmByName = sxmFiles.sorted {
-            sxmBasename($0).count > sxmBasename($1).count
-        }
-        guard !sxmByTime.isEmpty else {
-            return ([:], [:], Set(spectra.map(\.id)))
-        }
-
-        var buckets: [SXMMetadata.ID: [SpectroscopyFile]] = [:]
-        var parents: [SpectroscopyFile.ID: SXMMetadata.ID] = [:]
-        var unassociated: Set<SpectroscopyFile.ID> = []
-        for spectrum in spectra.sorted(by: { lhs, rhs in
-            lhs.filename.localizedStandardCompare(rhs.filename) == .orderedAscending
-        }) {
-            let resolution = manualAssociationProjection?
-                .resolution(forDATID: spectrum.id)
-                ?? .automaticAllowed
-            let parent: SXMMetadata?
-            switch resolution {
-            case .automaticAllowed:
-                parent = automaticSpectrumParent(
-                    for: spectrum,
-                    sxmFilesByTime: sxmByTime,
-                    sxmFilesByDescendingBasenameLength: sxmByName
-                )
-            case .manual(let sxmID):
-                parent = sxmFiles.first { $0.id == sxmID }
-            case .missingManualTarget:
-                parent = nil
-            }
-            guard let parent else {
-                unassociated.insert(spectrum.id)
-                continue
-            }
-            parents[spectrum.id] = parent.id
-            buckets[parent.id, default: []].append(spectrum)
-        }
-
-        var output: [SXMMetadata.ID: [SpectroscopyGroup]] = [:]
-        for file in sxmFiles {
-            guard let fileSpectra = buckets[file.id] else { continue }
-            output[file.id] = SpectroscopyGroup.compatibleGroups(
-                sxm: file,
-                spectra: fileSpectra
-            )
-        }
-        return (output, parents, unassociated)
+        let result = (try? SpectroscopyController.computeAssociations(
+            spectra: spectra,
+            sxmFiles: sxmFiles,
+            manualAssociationProjection: manualAssociationProjection,
+            checkCancellation: false
+        )) ?? SpectroscopyAssociationResult(
+            groupsByFileID: [:],
+            parentIDBySpectrumID: [:],
+            unassociatedSpectrumIDs: Set(spectra.map(\.id)),
+            spectraByFileID: [:],
+            associatedDATFilenamesByFileID: [:]
+        )
+        return (
+            result.groupsByFileID,
+            result.parentIDBySpectrumID,
+            result.unassociatedSpectrumIDs
+        )
     }
 
     internal func automaticSpectrumParent(
@@ -1138,10 +1123,10 @@ extension AppModel {
             for: spectrum,
             in: sxmFilesByDescendingBasenameLength
         )
-            ?? sxmFilesByTime.last(where: {
-                $0.modifiedTime <= spectrum.modifiedTime
-            })
-            ?? nearestSXM(to: spectrum, in: sxmFilesByTime)
+            ?? SpectroscopyController.automaticParentByTime(
+                for: spectrum.modifiedTime,
+                in: sxmFilesByTime
+            )
     }
 
     internal func sxmMatchingFilename(for spectrum: SpectroscopyFile, in sxmFilesByDescendingBasenameLength: [SXMMetadata]) -> SXMMetadata? {

@@ -544,8 +544,12 @@ extension AppModel {
         for path in outcome.trashedPaths {
             removeCachedData(for: path, clearThumbnails: false)
         }
-        if !outcome.trashedIDs.isEmpty {
-            thumbnails.invalidateAll()
+        if !outcome.trashedPaths.isEmpty {
+            thumbnails.invalidate(
+                standardizedPaths: outcome.trashedPaths.map {
+                    $0.standardizedFileURL.path
+                }
+            )
         }
 
         guard !outcome.trashedIDs.isEmpty else {

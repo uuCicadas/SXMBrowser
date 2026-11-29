@@ -22,10 +22,12 @@ struct ThumbnailCard: View {
 
     private var thumbnailTaskID: String {
         let modifiedBits = String(file.modifiedTime.timeIntervalSince1970.bitPattern, radix: 16)
+        let invalidationToken = model.thumbnails.invalidationToken(for: file.id)
         if isCurrent {
             return [
                 file.id.uuidString,
                 modifiedBits,
+                invalidationToken,
                 "selected",
                 model.selectedChannel,
                 model.selectedDirection.rawValue,
@@ -34,7 +36,7 @@ struct ThumbnailCard: View {
                 String(model.invertPalette)
             ].joined(separator: "|")
         }
-        return "\(file.id.uuidString)|\(modifiedBits)|default|\(model.stmPreviewPalette.rawValue)"
+        return "\(file.id.uuidString)|\(modifiedBits)|\(invalidationToken)|default|\(model.stmPreviewPalette.rawValue)"
     }
 
     private var associatedSpectrumCount: Int {
