@@ -803,3 +803,91 @@ func codecHasNoSharedEncoderOrDecoderState() async throws {
     #expect(results.count == 50)
     #expect(results.allSatisfy { $0 == expected })
 }
+
+@Test
+func directTransferInitializerValidatesDuplicatesConflictsAndExtensions()
+    throws
+{
+    let firstTag = try makeTransferTag(id: transferTagID, name: "Keep")
+    let duplicateNameTag = try makeTransferTag(
+        id: secondTransferTagID,
+        name: "kEeP"
+    )
+    let association = try DatasetManualAssociationV1(
+        datPath: "a.dat",
+        sxmPath: "a.sxm"
+    )
+    let conflictingAssociation = try DatasetManualAssociationV1(
+        datPath: "a.dat",
+        sxmPath: "b.sxm"
+    )
+    let datPath = try DatasetRelativePath.dat("hidden.dat")
+    let sxmPath = try DatasetRelativePath.sxm("wrong.sxm")
+
+    #expect(
+        capturedTransferError {
+            try DatasetMetadataTransferV1(
+                tags: [firstTag, duplicateNameTag],
+                manualAssociations: [],
+                hiddenDATPaths: [],
+                spectrumAxisPreferences: []
+            )
+        } == .duplicateEntry(path: "$.tags[1]", identity: "kEeP")
+    )
+    #expect(
+        capturedTransferError {
+            try DatasetMetadataTransferV1(
+                tags: [],
+                manualAssociations: [association, association],
+                hiddenDATPaths: [],
+                spectrumAxisPreferences: []
+            )
+        } == .duplicateEntry(
+            path: "$.manualAssociations[1]",
+            identity: "a.dat"
+        )
+    )
+    #expect(
+        capturedTransferError {
+            try DatasetMetadataTransferV1(
+                tags: [],
+                manualAssociations: [association, conflictingAssociation],
+                hiddenDATPaths: [],
+                spectrumAxisPreferences: []
+            )
+        } == .conflictingEntry(
+            path: "$.manualAssociations[1]",
+            identity: "a.dat"
+        )
+    )
+    #expect(
+        capturedTransferError {
+            try DatasetMetadataTransferV1(
+                tags: [],
+                manualAssociations: [],
+                hiddenDATPaths: [datPath, datPath],
+                spectrumAxisPreferences: []
+            )
+        } == .duplicateEntry(
+            path: "$.hiddenDATPaths[1]",
+            identity: "hidden.dat"
+        )
+    )
+    #expect(
+        capturedTransferError {
+            try DatasetMetadataTransferV1(
+                tags: [],
+                manualAssociations: [],
+                hiddenDATPaths: [sxmPath],
+                spectrumAxisPreferences: []
+            )
+        } == .invalidMetadata(
+            path: "$",
+            error: .unexpectedFileExtension(
+                path: "wrong.sxm",
+                expected: .dat,
+                actual: "sxm"
+            )
+        )
+    )
+}

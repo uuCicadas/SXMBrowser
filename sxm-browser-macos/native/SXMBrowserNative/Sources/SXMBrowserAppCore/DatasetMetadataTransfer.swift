@@ -26,22 +26,38 @@ public struct DatasetMetadataTransferV1: Equatable, Sendable {
         hiddenDATPaths: [DatasetRelativePath],
         spectrumAxisPreferences: [SpectrumAxisPreferenceV1]
     ) throws {
-        try rejectDuplicateTags(tags)
-        try rejectDuplicateAssociations(manualAssociations)
-        try rejectDuplicateHiddenPaths(hiddenDATPaths)
-        try rejectDuplicateAxisPreferences(spectrumAxisPreferences)
+        try validateUniqueTags(
+            tags,
+            onDuplicateID: { index, id in
+                throw DatasetMetadataTransferError.duplicateEntry(
+                    path: "$.tags[\(index)]",
+                    identity: id.uuidString.lowercased()
+                )
+            },
+            onDuplicateName: { index, name in
+                throw DatasetMetadataTransferError.duplicateEntry(
+                    path: "$.tags[\(index)]",
+                    identity: name
+                )
+            }
+        )
 
-        let validated: DatasetRecordV1
+        let validatedAssociations: [DatasetManualAssociationV1]
         do {
-            validated = try DatasetRecordV1(
-                id: Self.validationDatasetID,
-                folderBookmark: nil,
-                lastKnownPath: "/",
-                tags: tags,
-                manualAssociations: manualAssociations,
-                hiddenDATPaths: hiddenDATPaths,
-                spectrumAxisPreferences: spectrumAxisPreferences,
-                updatedAt: Date(timeIntervalSinceReferenceDate: 0)
+            validatedAssociations = try canonicalAssociations(
+                manualAssociations,
+                onDuplicate: { index, association in
+                    throw DatasetMetadataTransferError.duplicateEntry(
+                        path: "$.manualAssociations[\(index)]",
+                        identity: association.datPath.rawValue
+                    )
+                },
+                onConflict: { index, association in
+                    throw DatasetMetadataTransferError.conflictingEntry(
+                        path: "$.manualAssociations[\(index)]",
+                        identity: association.datPath.rawValue
+                    )
+                }
             )
         } catch let error as DatasetMetadataValidationError {
             throw DatasetMetadataTransferError.invalidMetadata(
@@ -50,33 +66,50 @@ public struct DatasetMetadataTransferV1: Equatable, Sendable {
             )
         }
 
+        let validatedHiddenDATPaths: [DatasetRelativePath]
         do {
-            self.tags = try validated.tags.map { tag in
-                try DatasetTagV1(
-                    id: tag.id,
-                    name: tag.name,
-                    sxmPaths: tag.sxmPaths.sorted()
-                )
-            }
+            validatedHiddenDATPaths = try orderedUnique(
+                hiddenDATPaths,
+                onDuplicate: { index, path in
+                    throw DatasetMetadataTransferError.duplicateEntry(
+                        path: "$.hiddenDATPaths[\(index)]",
+                        identity: path.rawValue
+                    )
+                },
+                validating: { try $0.validated(for: .dat) }
+            )
         } catch let error as DatasetMetadataValidationError {
             throw DatasetMetadataTransferError.invalidMetadata(
-                path: "$.tags",
+                path: "$",
                 error: error
             )
         }
-        self.manualAssociations = validated.manualAssociations.sorted(
+
+        let validatedAxisPreferences = try canonicalAxisPreferences(
+            spectrumAxisPreferences,
+            onDuplicate: { index, preference in
+                throw DatasetMetadataTransferError.duplicateEntry(
+                    path: "$.spectrumAxisPreferences[\(index)]",
+                    identity: preference.key.stableIdentifier
+                )
+            },
+            onConflict: { index, preference in
+                throw DatasetMetadataTransferError.conflictingEntry(
+                    path: "$.spectrumAxisPreferences[\(index)]",
+                    identity: preference.key.stableIdentifier
+                )
+            }
+        )
+
+        self.tags = tags.map { $0.withSortedSXMPaths() }
+        self.manualAssociations = validatedAssociations.sorted(
             by: associationSortsBefore
         )
-        self.hiddenDATPaths = validated.hiddenDATPaths.sorted()
-        self.spectrumAxisPreferences =
-            validated.spectrumAxisPreferences.sorted(
-                by: axisPreferenceSortsBefore
-            )
+        self.hiddenDATPaths = validatedHiddenDATPaths.sorted()
+        self.spectrumAxisPreferences = validatedAxisPreferences.sorted(
+            by: axisPreferenceSortsBefore
+        )
     }
-
-    private static let validationDatasetID = UUID(
-        uuidString: "00000000-0000-0000-0000-000000000000"
-    )!
 }
 
 public enum DatasetMetadataTransferError:
@@ -815,91 +848,6 @@ private func mapValidationError<Result>(
             path: path,
             error: error
         )
-    }
-}
-
-private func rejectDuplicateTags(
-    _ tags: [DatasetTagV1]
-) throws {
-    var seenIDs: Set<UUID> = []
-    var seenNames: Set<String> = []
-    for (index, tag) in tags.enumerated() {
-        let path = "$.tags[\(index)]"
-        guard seenIDs.insert(tag.id).inserted else {
-            throw DatasetMetadataTransferError.duplicateEntry(
-                path: path,
-                identity: tag.id.uuidString.lowercased()
-            )
-        }
-        let nameKey = canonicalTagComparisonKey(tag.name)
-        guard seenNames.insert(nameKey).inserted else {
-            throw DatasetMetadataTransferError.duplicateEntry(
-                path: path,
-                identity: tag.name
-            )
-        }
-    }
-}
-
-private func rejectDuplicateAssociations(
-    _ associations: [DatasetManualAssociationV1]
-) throws {
-    var targetByDAT: [
-        DatasetRelativePath: DatasetRelativePath
-    ] = [:]
-    for (index, association) in associations.enumerated() {
-        if let existing = targetByDAT[association.datPath] {
-            let path = "$.manualAssociations[\(index)]"
-            if existing == association.sxmPath {
-                throw DatasetMetadataTransferError.duplicateEntry(
-                    path: path,
-                    identity: association.datPath.rawValue
-                )
-            }
-            throw DatasetMetadataTransferError.conflictingEntry(
-                path: path,
-                identity: association.datPath.rawValue
-            )
-        }
-        targetByDAT[association.datPath] = association.sxmPath
-    }
-}
-
-private func rejectDuplicateHiddenPaths(
-    _ paths: [DatasetRelativePath]
-) throws {
-    var seen: Set<DatasetRelativePath> = []
-    for (index, path) in paths.enumerated() {
-        guard seen.insert(path).inserted else {
-            throw DatasetMetadataTransferError.duplicateEntry(
-                path: "$.hiddenDATPaths[\(index)]",
-                identity: path.rawValue
-            )
-        }
-    }
-}
-
-private func rejectDuplicateAxisPreferences(
-    _ preferences: [SpectrumAxisPreferenceV1]
-) throws {
-    var selectionByKey: [
-        SpectrumAxisPreferenceKeyV1: AxisSelection
-    ] = [:]
-    for (index, preference) in preferences.enumerated() {
-        if let existing = selectionByKey[preference.key] {
-            let path = "$.spectrumAxisPreferences[\(index)]"
-            if existing == preference.selection {
-                throw DatasetMetadataTransferError.duplicateEntry(
-                    path: path,
-                    identity: preference.key.stableIdentifier
-                )
-            }
-            throw DatasetMetadataTransferError.conflictingEntry(
-                path: path,
-                identity: preference.key.stableIdentifier
-            )
-        }
-        selectionByKey[preference.key] = preference.selection
     }
 }
 

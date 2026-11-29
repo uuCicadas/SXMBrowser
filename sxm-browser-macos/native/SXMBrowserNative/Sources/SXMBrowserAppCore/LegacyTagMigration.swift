@@ -31,54 +31,39 @@ public final class UserDefaultsLegacyTagDefaultsAccess:
     @unchecked Sendable
 {
     private let defaults: UserDefaults
-    private let lock = NSLock()
 
     public init(defaults: UserDefaults = .standard) {
         self.defaults = defaults
     }
 
     public func migrationCompleted(forKey key: String) throws -> Bool {
-        withLock {
-            defaults.object(forKey: key) != nil
-                && defaults.bool(forKey: key)
-        }
+        defaults.object(forKey: key) != nil
+            && defaults.bool(forKey: key)
     }
 
     public func legacyTagSnapshot(
         keyPrefix: String
     ) throws -> LegacyTagDefaultsSnapshot {
-        withLock {
-            let entries = defaults.dictionaryRepresentation().keys
-                .filter { $0.hasPrefix(keyPrefix) }
-                .map { key in
-                    LegacyTagDefaultsEntry(
-                        key: key,
-                        data: defaults.data(forKey: key)
-                    )
-                }
-            return LegacyTagDefaultsSnapshot(entries: entries)
-        }
+        let entries = defaults.dictionaryRepresentation().keys
+            .filter { $0.hasPrefix(keyPrefix) }
+            .map { key in
+                LegacyTagDefaultsEntry(
+                    key: key,
+                    data: defaults.data(forKey: key)
+                )
+            }
+        return LegacyTagDefaultsSnapshot(entries: entries)
     }
 
     public func setMigrationCompleted(
         _ completed: Bool,
         forKey key: String
     ) throws {
-        try withLock {
-            defaults.set(completed, forKey: key)
-            guard defaults.object(forKey: key) != nil,
-                  defaults.bool(forKey: key) == completed else {
-                throw LegacyTagDefaultsError.markerVerificationFailed
-            }
+        defaults.set(completed, forKey: key)
+        guard defaults.object(forKey: key) != nil,
+              defaults.bool(forKey: key) == completed else {
+            throw LegacyTagDefaultsError.markerVerificationFailed
         }
-    }
-
-    private func withLock<Result>(
-        _ operation: () throws -> Result
-    ) rethrows -> Result {
-        lock.lock()
-        defer { lock.unlock() }
-        return try operation()
     }
 }
 
@@ -128,6 +113,7 @@ public struct LegacyTagMigrationIssue: Equatable, Sendable {
 public enum LegacyTagMigrationStatus: Equatable, Sendable {
     case alreadyCompleted
     case completed
+    case completedWithIssues
     case incomplete
 }
 
@@ -260,15 +246,6 @@ public actor LegacyTagMigrator {
             )
         }
 
-        guard issues.isEmpty else {
-            return report(
-                status: .incomplete,
-                sourceCount: snapshot.entries.count,
-                counts: counts,
-                issues: issues
-            )
-        }
-
         do {
             try defaults.setMigrationCompleted(
                 true,
@@ -295,10 +272,10 @@ public actor LegacyTagMigrator {
         }
 
         return report(
-            status: .completed,
+            status: issues.isEmpty ? .completed : .completedWithIssues,
             sourceCount: snapshot.entries.count,
             counts: counts,
-            issues: []
+            issues: issues
         )
     }
 
