@@ -186,3 +186,50 @@ func colorizeMissingValuesTransparencyRespectsFlag() {
     #expect(transparentRGBA[3] == 0)
     #expect(transparentRGBA[7] == 255)
 }
+
+@Test
+func colorizeHighBaselineMatrixPreservesDynamicRangeAndZeroCopyCGImageByteOrder() throws {
+    let matrix = Matrix(
+        width: 3,
+        height: 1,
+        values: [10_000_000, 10_000_001, 10_000_002]
+    )
+    let rgba = SXMRenderer.colorize(
+        matrix: matrix,
+        palette: .gray,
+        vmin: 10_000_000,
+        vmax: 10_000_002,
+        invert: false
+    )
+    #expect(Array(rgba[0..<4]) == [0, 0, 0, 255])
+    #expect(abs(Int(rgba[4]) - 128) <= 1)
+    #expect(Array(rgba[8..<12]) == [255, 255, 255, 255])
+
+    let colorMatrix = Matrix(width: 2, height: 1, values: [0, 1])
+    let cgImage = try SXMRenderer.renderProcessedImage(
+        matrix: colorMatrix,
+        options: RenderOptions(
+            channel: "Z",
+            direction: .fwd,
+            processing: .raw,
+            palette: .coolwarm,
+            vmin: 0,
+            vmax: 1
+        )
+    )
+    let colorSpace = try #require(CGColorSpace(name: CGColorSpace.sRGB))
+    let context = try #require(CGContext(
+        data: nil,
+        width: 2,
+        height: 1,
+        bitsPerComponent: 8,
+        bytesPerRow: 8,
+        space: colorSpace,
+        bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+    ))
+    context.draw(cgImage, in: CGRect(x: 0, y: 0, width: 2, height: 1))
+    let raw = try #require(context.data).assumingMemoryBound(to: UInt8.self)
+    // Coolwarm start (59, 76, 192, 255) -> end (180, 4, 38, 255)
+    #expect(raw[0] == 59 && raw[1] == 76 && raw[2] == 192 && raw[3] == 255)
+    #expect(raw[4] == 180 && raw[5] == 4 && raw[6] == 38 && raw[7] == 255)
+}

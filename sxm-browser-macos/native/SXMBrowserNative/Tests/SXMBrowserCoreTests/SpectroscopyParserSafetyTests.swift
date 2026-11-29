@@ -241,3 +241,92 @@ func datRejectsOversizedAndBinaryFilesWithoutFullRead() throws {
     }
     #expect(caughtBinary)
 }
+
+@Test
+func headerLoadingReadsOnlyHeaderMetadataAndLoadsCurveDataLazily() async throws {
+    let directory = FileManager.default.temporaryDirectory
+        .appendingPathComponent("spectroscopy-lazy-\(UUID().uuidString)", isDirectory: true)
+    try FileManager.default.createDirectory(
+        at: directory,
+        withIntermediateDirectories: true
+    )
+    defer { try? FileManager.default.removeItem(at: directory) }
+
+    // Create two valid files + one file > 256 KiB whose trailing data exceeds sniff window,
+    // plus one corrupt file without [DATA].
+    let validA = directory.appendingPathComponent("A-bias.dat")
+    let validB = directory.appendingPathComponent("B-large.dat")
+    let invalidC = directory.appendingPathComponent("C-missing-data.dat")
+
+    let contentA = """
+    Experiment\tBias Spectroscopy
+    X (m)\t1.5E-9
+    Y (m)\t-2.5u
+    [DATA]
+    Bias (V)\tCurrent (A)\tAux (V)
+    0\t10E-12\t1.5 u
+    1\t20E-12\t2.5 µ
+    """
+    try Data(contentA.utf8).write(to: validA)
+
+    var largeText = """
+    Experiment\tZ spectroscopy
+    X (m)\t100p
+    Y (m)\t200n
+    [DATA]
+    Z rel (m)\tOC M1 Freq. Shift (Hz)
+    """ + "\n"
+    let row = "1.0E-10\t-4.5E+0\n"
+    let repeatCount = (300_000 / row.utf8.count) + 1
+    largeText += String(repeating: row, count: repeatCount)
+    try Data(largeText.utf8).write(to: validB)
+
+    try Data("Experiment\tBias\n".utf8).write(to: invalidC)
+
+    let parser = SpectroscopyParser()
+    let singleHeader = try parser.loadHeader(validA)
+    #expect(!singleHeader.curve.isDataLoaded)
+    #expect(singleHeader.curve.columns == ["Bias (V)", "Current (A)", "Aux (V)"])
+    #expect(singleHeader.curve.valuesByColumn.isEmpty)
+    #expect(singleHeader.curve.x.isEmpty)
+    #expect(singleHeader.curve.y.isEmpty)
+    #expect(singleHeader.xLabel == "Bias (V)")
+    #expect(singleHeader.yLabel == "Current (A)")
+    #expect(abs((singleHeader.position?.x ?? 0) - 1.5e-9) < 1e-18)
+    #expect(abs((singleHeader.position?.y ?? 0) + 2.5e-6) < 1e-15)
+
+    let report = try await parser.scanFolderHeaders(directory, maxConcurrency: 2)
+    #expect(report.items.map(\.filename) == ["A-bias.dat", "B-large.dat"])
+    #expect(report.items.allSatisfy { !$0.curve.isDataLoaded })
+    #expect(report.issues.count == 1)
+    #expect(report.issues[0].file.lastPathComponent == "C-missing-data.dat")
+    #expect(report.issues[0].stage == .spectroscopyFile)
+
+    let loadedCurve = try parser.loadCurveData(for: singleHeader)
+    let eagerFile = try parser.loadFile(validA)
+    #expect(loadedCurve.isDataLoaded)
+    #expect(loadedCurve.id == singleHeader.curve.id)
+    #expect(loadedCurve.columns == eagerFile.curve.columns)
+    #expect(loadedCurve.x == eagerFile.curve.x)
+    #expect(loadedCurve.y == eagerFile.curve.y)
+    #expect(loadedCurve.valuesByColumn == eagerFile.curve.valuesByColumn)
+
+    let largeHeader = try #require(report.items.last)
+    let largeCurve = try parser.loadCurveData(for: largeHeader)
+    #expect(largeCurve.isDataLoaded)
+    #expect(largeCurve.x.count == repeatCount)
+
+    // Confirm scanFolderHeaders propagates Task cancellation.
+    let wasCancelled = await Task {
+        withUnsafeCurrentTask { $0?.cancel() }
+        do {
+            _ = try await parser.scanFolderHeaders(directory)
+            return false
+        } catch is CancellationError {
+            return true
+        } catch {
+            return false
+        }
+    }.value
+    #expect(wasCancelled)
+}

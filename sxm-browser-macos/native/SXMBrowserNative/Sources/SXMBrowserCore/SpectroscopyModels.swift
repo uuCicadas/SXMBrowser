@@ -94,6 +94,7 @@ public struct SpectroscopyCurve: Identifiable, Hashable, Sendable {
     public let x: [Double]
     public let y: [Double]
     public let columnSchema: SpectroscopyColumnSchema
+    public let isDataLoaded: Bool
 
     public init(
         id: UUID = UUID(),
@@ -102,7 +103,8 @@ public struct SpectroscopyCurve: Identifiable, Hashable, Sendable {
         columns: [String],
         valuesByColumn: [String: [Double]],
         x: [Double],
-        y: [Double]
+        y: [Double],
+        isDataLoaded: Bool = true
     ) {
         self.id = id
         self.filename = filename
@@ -112,6 +114,7 @@ public struct SpectroscopyCurve: Identifiable, Hashable, Sendable {
         self.x = x
         self.y = y
         self.columnSchema = SpectroscopyColumnSchema(columns: columns)
+        self.isDataLoaded = isDataLoaded
     }
 
     public func points(xColumn: String, yColumn: String) -> [(x: Double, y: Double)]? {

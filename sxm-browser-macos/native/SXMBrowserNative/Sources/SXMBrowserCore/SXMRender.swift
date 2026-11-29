@@ -1,3 +1,4 @@
+import Accelerate
 import CoreGraphics
 import Foundation
 import ImageIO
@@ -58,42 +59,116 @@ public enum SXMRenderer {
         cancellation: CancellationCheckpoint
     ) throws -> MatrixStatistics? {
         try cancellation.check()
-        var finite: [Float] = []
-        finite.reserveCapacity(matrix.values.count)
+        let totalCount = matrix.values.count
+        guard totalCount > 0 else { return nil }
 
+        let finiteBuffer = UnsafeMutableBufferPointer<Float>.allocate(capacity: totalCount)
+        defer { finiteBuffer.deallocate() }
+        guard let finiteBase = finiteBuffer.baseAddress else { return nil }
+
+        var finiteCount = 0
+        var countDouble = 0.0
         var mean = 0.0
         var sumOfSquaredDeviations = 0.0
-        for (index, sample) in matrix.values.enumerated() {
-            if index.isMultiple(of: 4_096) {
-                try cancellation.check()
+        var minVal = Float.infinity
+        var maxVal = -Float.infinity
+
+        try matrix.values.withUnsafeBufferPointer { valuesBuffer in
+            guard let valuesBase = valuesBuffer.baseAddress else { return }
+            for index in 0..<totalCount {
+                if index.isMultiple(of: 4_096) {
+                    try cancellation.check()
+                }
+                let sample = valuesBase[index]
+                guard sample.isFinite else { continue }
+                finiteBase[finiteCount] = sample
+                finiteCount += 1
+                if sample < minVal { minVal = sample }
+                if sample > maxVal { maxVal = sample }
+
+                countDouble += 1.0
+                let value = Double(sample)
+                let delta = value - mean
+                mean += delta / countDouble
+                let adjustedDelta = value - mean
+                sumOfSquaredDeviations += delta * adjustedDelta
             }
-            guard sample.isFinite else { continue }
-            finite.append(sample)
-            let value = Double(sample)
-            let count = Double(finite.count)
-            let delta = value - mean
-            mean += delta / count
-            let adjustedDelta = value - mean
-            sumOfSquaredDeviations += delta * adjustedDelta
         }
-        guard !finite.isEmpty else { return nil }
+        guard finiteCount > 0 else { return nil }
 
         try cancellation.check()
-        finite.sort()
-        try cancellation.check()
-        let minValue = Double(finite[0])
-        let maxValue = Double(finite[finite.count - 1])
-        let variance = max(
-            0,
-            sumOfSquaredDeviations / Double(finite.count)
-        )
+        let variance = max(0, sumOfSquaredDeviations / countDouble)
+        let p1: Double
+        let p99: Double
+        if finiteCount == 1 {
+            let only = Double(finiteBase[0])
+            p1 = only
+            p99 = only
+        } else {
+            let pos1 = (1.0 / 100.0) * Double(finiteCount - 1)
+            let lo1 = Int(floor(pos1))
+            let hi1 = Int(ceil(pos1))
+            let lo1Val = try quickSelectKth(
+                finiteBuffer,
+                rangeStart: 0,
+                rangeEnd: finiteCount - 1,
+                targetIndex: lo1,
+                cancellation: cancellation
+            )
+            if hi1 == lo1 {
+                p1 = Double(lo1Val)
+            } else {
+                let hi1Val = try selectMinimum(
+                    in: finiteBuffer,
+                    rangeStart: hi1,
+                    rangeEnd: finiteCount - 1,
+                    cancellation: cancellation
+                )
+                let t1 = pos1 - Double(lo1)
+                p1 = Double(lo1Val) * (1 - t1) + Double(hi1Val) * t1
+            }
+
+            let pos99 = (99.0 / 100.0) * Double(finiteCount - 1)
+            let lo99 = Int(floor(pos99))
+            let hi99 = Int(ceil(pos99))
+            let lo99Val: Float
+            if lo99 == lo1 {
+                lo99Val = lo1Val
+            } else if lo99 == hi1 {
+                lo99Val = finiteBase[hi1]
+            } else {
+                lo99Val = try quickSelectKth(
+                    finiteBuffer,
+                    rangeStart: hi1 + 1,
+                    rangeEnd: finiteCount - 1,
+                    targetIndex: lo99,
+                    cancellation: cancellation
+                )
+            }
+
+            if hi99 == lo99 {
+                p99 = Double(lo99Val)
+            } else if hi99 == hi1 {
+                let t99 = pos99 - Double(lo99)
+                p99 = Double(lo99Val) * (1 - t99) + Double(finiteBase[hi1]) * t99
+            } else {
+                let hi99Val = try selectMinimum(
+                    in: finiteBuffer,
+                    rangeStart: lo99 + 1,
+                    rangeEnd: finiteCount - 1,
+                    cancellation: cancellation
+                )
+                let t99 = pos99 - Double(lo99)
+                p99 = Double(lo99Val) * (1 - t99) + Double(hi99Val) * t99
+            }
+        }
 
         return MatrixStatistics(
-            count: finite.count,
-            min: minValue,
-            max: maxValue,
-            p1: percentile(finite, 1),
-            p99: percentile(finite, 99),
+            count: finiteCount,
+            min: Double(minVal),
+            max: Double(maxVal),
+            p1: p1,
+            p99: p99,
             mean: mean,
             std: sqrt(variance)
         )
@@ -287,18 +362,43 @@ public enum SXMRenderer {
             )
         }
 
-        let rgba = try colorize(
-            matrix: targetMatrix,
-            palette: options.palette,
-            vmin: resolvedMin,
-            vmax: resolvedMax,
-            invert: options.invert,
-            transparentMissingValues: options.transparentMissingValues,
-            cancellation: cancellation
+        let (pixelCount, pixelOverflow) = targetMatrix.width.multipliedReportingOverflow(
+            by: targetMatrix.height
         )
-        try cancellation.check()
+        let (byteCount, byteOverflow) = pixelCount.multipliedReportingOverflow(by: 4)
+        guard !pixelOverflow,
+              !byteOverflow,
+              targetMatrix.width > 0,
+              targetMatrix.height > 0,
+              byteCount > 0 else {
+            throw SXMRenderError.imageCreationFailed
+        }
+
+        let rawBuffer = UnsafeMutableRawPointer.allocate(
+            byteCount: byteCount,
+            alignment: MemoryLayout<UInt32>.alignment
+        )
+        do {
+            try colorizeIntoBuffer(
+                matrix: targetMatrix,
+                palette: options.palette,
+                vmin: resolvedMin,
+                vmax: resolvedMax,
+                invert: options.invert,
+                transparentMissingValues: options.transparentMissingValues,
+                destinationRaw: rawBuffer,
+                pixelCount: pixelCount,
+                cancellation: cancellation
+            )
+            try cancellation.check()
+        } catch {
+            rawBuffer.deallocate()
+            throw error
+        }
+
         guard let cgImage = makeCGImage(
-            rgba: rgba,
+            ownedRGBABuffer: rawBuffer,
+            byteCount: byteCount,
             width: targetMatrix.width,
             height: targetMatrix.height
         ) else {
@@ -315,6 +415,41 @@ public enum SXMRenderer {
         return cgImage
     }
 
+    public static func fastMinMax(_ matrix: Matrix) -> (vmin: Double, vmax: Double)? {
+        try! fastMinMax(matrix, cancellation: .none)
+    }
+
+    public static func fastMinMax(
+        _ matrix: Matrix,
+        cancellation: CancellationCheckpoint
+    ) throws -> (vmin: Double, vmax: Double)? {
+        try cancellation.check()
+        var minVal = Float.infinity
+        var maxVal = -Float.infinity
+
+        try matrix.values.withUnsafeBufferPointer { buffer in
+            guard let base = buffer.baseAddress else { return }
+            let count = buffer.count
+            var start = 0
+            while start < count {
+                try cancellation.check()
+                let end = min(count, start + 4_096)
+                for index in start..<end {
+                    let sample = base[index]
+                    if sample.isFinite {
+                        if sample < minVal { minVal = sample }
+                        if sample > maxVal { maxVal = sample }
+                    }
+                }
+                start = end
+            }
+        }
+
+        guard minVal <= maxVal else { return nil }
+        try cancellation.check()
+        return (Double(minVal), Double(maxVal))
+    }
+
     public static func automaticScale(_ matrix: Matrix) -> (vmin: Double, vmax: Double)? {
         try! automaticScale(matrix, cancellation: .none)
     }
@@ -323,13 +458,7 @@ public enum SXMRenderer {
         _ matrix: Matrix,
         cancellation: CancellationCheckpoint
     ) throws -> (vmin: Double, vmax: Double)? {
-        guard let statistics = try statistics(
-            matrix,
-            cancellation: cancellation
-        ) else {
-            return nil
-        }
-        return automaticScale(statistics)
+        try fastMinMax(matrix, cancellation: cancellation)
     }
 
     public static func automaticScale(
@@ -366,6 +495,53 @@ public enum SXMRenderer {
         transparentMissingValues: Bool = false,
         cancellation: CancellationCheckpoint
     ) throws -> [UInt8] {
+        let (pixelCount, pixelOverflow) = matrix.width.multipliedReportingOverflow(
+            by: matrix.height
+        )
+        let (byteCount, byteOverflow) = pixelCount.multipliedReportingOverflow(by: 4)
+        guard !pixelOverflow, !byteOverflow, pixelCount > 0 else {
+            try cancellation.check()
+            return []
+        }
+
+        var colorizeError: Error?
+        let rgba = [UInt8](unsafeUninitializedCapacity: byteCount) { buffer, initializedCount in
+            initializedCount = 0
+            guard let base = buffer.baseAddress else { return }
+            do {
+                try colorizeIntoBuffer(
+                    matrix: matrix,
+                    palette: palette,
+                    vmin: vmin,
+                    vmax: vmax,
+                    invert: invert,
+                    transparentMissingValues: transparentMissingValues,
+                    destinationRaw: UnsafeMutableRawPointer(base),
+                    pixelCount: pixelCount,
+                    cancellation: cancellation
+                )
+                initializedCount = byteCount
+            } catch {
+                colorizeError = error
+            }
+        }
+        if let colorizeError {
+            throw colorizeError
+        }
+        return rgba
+    }
+
+    private static func colorizeIntoBuffer(
+        matrix: Matrix,
+        palette: PaletteName,
+        vmin: Double?,
+        vmax: Double?,
+        invert: Bool,
+        transparentMissingValues: Bool,
+        destinationRaw: UnsafeMutableRawPointer,
+        pixelCount: Int,
+        cancellation: CancellationCheckpoint
+    ) throws {
         let auto = try (vmin == nil || vmax == nil)
             ? automaticScale(matrix, cancellation: cancellation)
             : nil
@@ -375,40 +551,206 @@ public enum SXMRenderer {
 
         try cancellation.check()
         let lookup = PaletteStore.shared.lookup(for: palette)
-        var rgba = [UInt8](repeating: 255, count: matrix.width * matrix.height * 4)
+        let lut = invert ? lookup.invertedRGBA8888LUT : lookup.normalRGBA8888LUT
+        let maxLUTIndexInt = PaletteLookup.lutEntryCount - 1
+        let missingPixel: UInt32 = transparentMissingValues ? 0x0000_0000 : lut[0]
+        let count = min(matrix.values.count, pixelCount)
+
+        if !hasSpan {
+            let constantPixel = lookup.packedColor(at: 0.5)
+            try matrix.values.withUnsafeBufferPointer { valuesBuffer in
+                guard let valuesBase = valuesBuffer.baseAddress else { return }
+                var idx = 0
+                while idx < count {
+                    try cancellation.check()
+                    let end = min(count, idx + 4_096)
+                    for i in idx..<end {
+                        let pixel = valuesBase[i].isFinite ? constantPixel : missingPixel
+                        destinationRaw.storeBytes(of: pixel, toByteOffset: i &* 4, as: UInt32.self)
+                    }
+                    idx = end
+                }
+            }
+            for i in count..<pixelCount {
+                destinationRaw.storeBytes(of: missingPixel, toByteOffset: i &* 4, as: UInt32.self)
+            }
+            try cancellation.check()
+            return
+        }
+
         let span = hi - lo
+        let maxLUTIndexDouble = Double(maxLUTIndexInt)
+        var scaleDouble = maxLUTIndexDouble / span
+        var offsetDouble = (-lo / span) * maxLUTIndexDouble + 0.5
+        var scaleFloat = Float(scaleDouble)
+        var offsetFloat = Float(offsetDouble)
+        let useFloatVDSP = scaleFloat.isFinite
+            && offsetFloat.isFinite
+            && abs(offsetDouble) <= 65_536.0
+            && abs(lo) <= 1e30
+            && abs(hi) <= 1e30
+        let useDoubleVDSP = !useFloatVDSP && scaleDouble.isFinite && offsetDouble.isFinite
+
+        let chunkSize = 4_096
+        var floatScratch = [Float](repeating: 0, count: useFloatVDSP ? chunkSize : 0)
+        var doubleScratch = [Double](repeating: 0, count: useDoubleVDSP ? chunkSize : 0)
+        var indexScratch = [UInt32](repeating: 0, count: (useFloatVDSP || useDoubleVDSP) ? chunkSize : 0)
+        var clipLowFloat: Float = 0
+        var clipHighFloat = Float(maxLUTIndexInt)
+        var clipLowDouble: Double = 0
+        var clipHighDouble = maxLUTIndexDouble
+
         try matrix.values.withUnsafeBufferPointer { valuesBuffer in
-            try rgba.withUnsafeMutableBufferPointer { rgbaBuffer in
+            try lut.withUnsafeBufferPointer { lutBuffer in
                 guard let valuesBase = valuesBuffer.baseAddress,
-                      let rgbaBase = rgbaBuffer.baseAddress else { return }
-                let count = min(valuesBuffer.count, rgbaBuffer.count / 4)
-                for idx in 0..<count {
-                    if idx.isMultiple(of: 4_096) {
+                      let lutBase = lutBuffer.baseAddress else { return }
+
+                if useFloatVDSP {
+                    try floatScratch.withUnsafeMutableBufferPointer { floatBuf in
+                        try indexScratch.withUnsafeMutableBufferPointer { indexBuf in
+                            guard let floatPtr = floatBuf.baseAddress,
+                                  let indexPtr = indexBuf.baseAddress else { return }
+                            var start = 0
+                            while start < count {
+                                try cancellation.check()
+                                let chunkCount = min(chunkSize, count - start)
+                                let n = vDSP_Length(chunkCount)
+                                vDSP_vsmsa(
+                                    valuesBase.advanced(by: start),
+                                    1,
+                                    &scaleFloat,
+                                    &offsetFloat,
+                                    floatPtr,
+                                    1,
+                                    n
+                                )
+                                vDSP_vclip(
+                                    floatPtr,
+                                    1,
+                                    &clipLowFloat,
+                                    &clipHighFloat,
+                                    floatPtr,
+                                    1,
+                                    n
+                                )
+                                vDSP_vfixu32(
+                                    floatPtr,
+                                    1,
+                                    indexPtr,
+                                    1,
+                                    n
+                                )
+                                for i in 0..<chunkCount {
+                                    let value = valuesBase[start + i]
+                                    let pixel: UInt32
+                                    if value.isFinite {
+                                        let lutIndex = min(maxLUTIndexInt, Int(indexPtr[i]))
+                                        pixel = lutBase[lutIndex]
+                                    } else {
+                                        pixel = missingPixel
+                                    }
+                                    destinationRaw.storeBytes(
+                                        of: pixel,
+                                        toByteOffset: (start + i) &* 4,
+                                        as: UInt32.self
+                                    )
+                                }
+                                start += chunkCount
+                            }
+                        }
+                    }
+                } else if useDoubleVDSP {
+                    try doubleScratch.withUnsafeMutableBufferPointer { doubleBuf in
+                        try indexScratch.withUnsafeMutableBufferPointer { indexBuf in
+                            guard let doublePtr = doubleBuf.baseAddress,
+                                  let indexPtr = indexBuf.baseAddress else { return }
+                            var start = 0
+                            while start < count {
+                                try cancellation.check()
+                                let chunkCount = min(chunkSize, count - start)
+                                let n = vDSP_Length(chunkCount)
+                                vDSP_vspdp(
+                                    valuesBase.advanced(by: start),
+                                    1,
+                                    doublePtr,
+                                    1,
+                                    n
+                                )
+                                vDSP_vsmsaD(
+                                    doublePtr,
+                                    1,
+                                    &scaleDouble,
+                                    &offsetDouble,
+                                    doublePtr,
+                                    1,
+                                    n
+                                )
+                                vDSP_vclipD(
+                                    doublePtr,
+                                    1,
+                                    &clipLowDouble,
+                                    &clipHighDouble,
+                                    doublePtr,
+                                    1,
+                                    n
+                                )
+                                vDSP_vfixu32D(
+                                    doublePtr,
+                                    1,
+                                    indexPtr,
+                                    1,
+                                    n
+                                )
+                                for i in 0..<chunkCount {
+                                    let value = valuesBase[start + i]
+                                    let pixel: UInt32
+                                    if value.isFinite {
+                                        let lutIndex = min(maxLUTIndexInt, Int(indexPtr[i]))
+                                        pixel = lutBase[lutIndex]
+                                    } else {
+                                        pixel = missingPixel
+                                    }
+                                    destinationRaw.storeBytes(
+                                        of: pixel,
+                                        toByteOffset: (start + i) &* 4,
+                                        as: UInt32.self
+                                    )
+                                }
+                                start += chunkCount
+                            }
+                        }
+                    }
+                } else {
+                    var idx = 0
+                    while idx < count {
                         try cancellation.check()
+                        let end = min(count, idx + chunkSize)
+                        for i in idx..<end {
+                            let value = valuesBase[i]
+                            let pixel: UInt32
+                            if value.isFinite {
+                                let scaled = min(1, max(0, (Double(value) - lo) / span))
+                                let lutIndex = min(maxLUTIndexInt, max(0, Int(scaled * maxLUTIndexDouble + 0.5)))
+                                pixel = lutBase[lutIndex]
+                            } else {
+                                pixel = missingPixel
+                            }
+                            destinationRaw.storeBytes(
+                                of: pixel,
+                                toByteOffset: i &* 4,
+                                as: UInt32.self
+                            )
+                        }
+                        idx = end
                     }
-                    let value = valuesBase[idx]
-                    let base = idx * 4
-                    if !value.isFinite && transparentMissingValues {
-                        rgbaBase[base] = 0
-                        rgbaBase[base + 1] = 0
-                        rgbaBase[base + 2] = 0
-                        rgbaBase[base + 3] = 0
-                        continue
-                    }
-                    var scaled = value.isFinite
-                        ? (hasSpan ? (Double(value) - lo) / span : 0.5)
-                        : 0
-                    scaled = min(1, max(0, scaled))
-                    if invert { scaled = 1 - scaled }
-                    let color = lookup.color(at: scaled)
-                    rgbaBase[base] = UInt8(min(255, max(0, round(color.r * 255))))
-                    rgbaBase[base + 1] = UInt8(min(255, max(0, round(color.g * 255))))
-                    rgbaBase[base + 2] = UInt8(min(255, max(0, round(color.b * 255))))
                 }
             }
         }
+
+        for i in count..<pixelCount {
+            destinationRaw.storeBytes(of: missingPixel, toByteOffset: i &* 4, as: UInt32.self)
+        }
         try cancellation.check()
-        return rgba
     }
 }
 
@@ -656,20 +998,125 @@ private func planeLinearFit(
     return output
 }
 
-private func percentile(_ sorted: [Float], _ p: Double) -> Double {
-    guard !sorted.isEmpty else { return 0 }
-    if sorted.count == 1 { return Double(sorted[0]) }
-    let pos = (p / 100) * Double(sorted.count - 1)
-    let lo = Int(floor(pos))
-    let hi = Int(ceil(pos))
-    if lo == hi { return Double(sorted[lo]) }
-    let t = pos - Double(lo)
-    return Double(sorted[lo]) * (1 - t) + Double(sorted[hi]) * t
+private func quickSelectKth(
+    _ buffer: UnsafeMutableBufferPointer<Float>,
+    rangeStart: Int,
+    rangeEnd: Int,
+    targetIndex: Int,
+    cancellation: CancellationCheckpoint
+) throws -> Float {
+    var left = rangeStart
+    var right = rangeEnd
+    var opsSinceCancelCheck = 0
+
+    while left < right {
+        try cancellation.check()
+        opsSinceCancelCheck = 0
+
+        let mid = left + ((right - left) >> 1)
+        if buffer[mid] < buffer[left] {
+            buffer.swapAt(left, mid)
+        }
+        if buffer[right] < buffer[left] {
+            buffer.swapAt(left, right)
+        }
+        if buffer[mid] < buffer[right] {
+            buffer.swapAt(mid, right)
+        }
+        let pivot = buffer[right]
+
+        var lt = left
+        var index = left
+        var gt = right
+
+        while index <= gt {
+            if opsSinceCancelCheck >= 4_096 {
+                try cancellation.check()
+                opsSinceCancelCheck = 0
+            }
+            opsSinceCancelCheck += 1
+
+            let value = buffer[index]
+            if value < pivot {
+                if index != lt {
+                    buffer.swapAt(lt, index)
+                }
+                lt += 1
+                index += 1
+            } else if value > pivot {
+                if index != gt {
+                    buffer.swapAt(index, gt)
+                }
+                gt -= 1
+            } else {
+                index += 1
+            }
+        }
+
+        if targetIndex < lt {
+            right = lt - 1
+        } else if targetIndex > gt {
+            left = gt + 1
+        } else {
+            return pivot
+        }
+    }
+    return buffer[left]
 }
 
-private func makeCGImage(rgba: [UInt8], width: Int, height: Int) -> CGImage? {
-    let data = Data(rgba) as CFData
-    guard let provider = CGDataProvider(data: data) else { return nil }
+private func selectMinimum(
+    in buffer: UnsafeMutableBufferPointer<Float>,
+    rangeStart: Int,
+    rangeEnd: Int,
+    cancellation: CancellationCheckpoint
+) throws -> Float {
+    var minIndex = rangeStart
+    var minValue = buffer[rangeStart]
+    var index = rangeStart + 1
+    var opsSinceCancelCheck = 0
+    while index <= rangeEnd {
+        if opsSinceCancelCheck >= 4_096 {
+            try cancellation.check()
+            opsSinceCancelCheck = 0
+        }
+        opsSinceCancelCheck += 1
+        let value = buffer[index]
+        if value < minValue {
+            minValue = value
+            minIndex = index
+        }
+        index += 1
+    }
+    if minIndex != rangeStart {
+        buffer.swapAt(rangeStart, minIndex)
+    }
+    return minValue
+}
+
+private func releaseOwnedRGBABuffer(
+    info: UnsafeMutableRawPointer?,
+    data: UnsafeRawPointer,
+    size: Int
+) {
+    info?.deallocate()
+}
+
+private func makeCGImage(
+    ownedRGBABuffer: UnsafeMutableRawPointer,
+    byteCount: Int,
+    width: Int,
+    height: Int
+) -> CGImage? {
+    guard width > 0, height > 0, byteCount > 0,
+          let provider = CGDataProvider(
+              dataInfo: ownedRGBABuffer,
+              data: ownedRGBABuffer,
+              size: byteCount,
+              releaseData: releaseOwnedRGBABuffer
+          ) else {
+        ownedRGBABuffer.deallocate()
+        return nil
+    }
     return CGImage(
         width: width,
         height: height,

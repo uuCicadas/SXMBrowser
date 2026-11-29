@@ -123,19 +123,19 @@ func rendererUsesBundledPaletteAndPreservesInversion() {
             255, 255, 255, 255,
         ]
     )
-    #expect(
-        inverted == [
-            255, 255, 255, 255,
-            128, 128, 128, 255,
-            0, 0, 0, 255,
-        ]
-    )
+    #expect(Array(inverted[0..<4]) == [255, 255, 255, 255])
+    #expect(Array(inverted[8..<12]) == [0, 0, 0, 255])
+    for channelIndex in 4..<7 {
+        #expect(abs(Int(inverted[channelIndex]) - 128) <= 1)
+    }
+    #expect(inverted[7] == 255)
 }
 
 @Test
 func paletteLookupMatchesLinearReferenceAtStopsAndBetweenThem() {
     for palette in PaletteName.allCases {
         let stops = PaletteStore.shared.stops(for: palette)
+        let lookup = PaletteStore.shared.lookup(for: palette)
         var values: [Float] = [-0.25, 0, 1, 1.25, .nan, .infinity]
         for stop in stops {
             let value = Float(stop.position)
@@ -147,13 +147,6 @@ func paletteLookupMatchesLinearReferenceAtStopsAndBetweenThem() {
         let matrix = Matrix(width: values.count, height: 1, values: values)
 
         for invert in [false, true] {
-            let actual = SXMRenderer.colorize(
-                matrix: matrix,
-                palette: palette,
-                vmin: 0,
-                vmax: 1,
-                invert: invert
-            )
             let expected = values.flatMap { value -> [UInt8] in
                 let normalized = value.isFinite ? min(1, max(0, Double(value))) : 0
                 return referenceLinearRGBA(
@@ -161,7 +154,48 @@ func paletteLookupMatchesLinearReferenceAtStopsAndBetweenThem() {
                     at: invert ? 1 - normalized : normalized
                 )
             }
-            #expect(actual == expected, "\(palette.rawValue), invert: \(invert)")
+            let exactLookupRGBA = values.flatMap { value -> [UInt8] in
+                let normalized = value.isFinite ? min(1, max(0, Double(value))) : 0
+                let c = lookup.color(at: invert ? 1 - normalized : normalized)
+                return [c.r, c.g, c.b].map { UInt8(min(255, max(0, round($0 * 255)))) } + [255]
+            }
+            #expect(exactLookupRGBA == expected, "Exact PaletteLookup mismatch for \(palette.rawValue), invert: \(invert)")
+
+            let actual = SXMRenderer.colorize(
+                matrix: matrix,
+                palette: palette,
+                vmin: 0,
+                vmax: 1,
+                invert: invert
+            )
+            #expect(actual.count == expected.count)
+            for byteIndex in actual.indices {
+                if byteIndex % 4 == 3 {
+                    #expect(actual[byteIndex] == expected[byteIndex], "\(palette.rawValue), invert: \(invert), alpha at \(byteIndex)")
+                } else {
+                    #expect(
+                        abs(Int(actual[byteIndex]) - Int(expected[byteIndex])) <= 1,
+                        "\(palette.rawValue), invert: \(invert), byte \(byteIndex): actual=\(actual[byteIndex]) expected=\(expected[byteIndex])"
+                    )
+                }
+            }
+        }
+    }
+}
+
+@Test
+func paletteLookupPrecomputes4096RGBA8888LUTsInLittleEndianOrder() {
+    for palette in PaletteName.allCases {
+        let lookup = PaletteStore.shared.lookup(for: palette)
+        #expect(lookup.normalRGBA8888LUT.count == PaletteLookup.lutEntryCount)
+        #expect(lookup.invertedRGBA8888LUT.count == PaletteLookup.lutEntryCount)
+
+        for index in 0..<PaletteLookup.lutEntryCount {
+            let normalPacked = lookup.normalRGBA8888LUT[index]
+            let invertedPacked = lookup.invertedRGBA8888LUT[PaletteLookup.lutEntryCount - 1 - index]
+            #expect(normalPacked == invertedPacked)
+            // Verify alpha byte (MSB in little-endian 0xAA_BB_GG_RR) is 0xFF.
+            #expect((UInt32(littleEndian: normalPacked) >> 24) == 0xFF)
         }
     }
 }

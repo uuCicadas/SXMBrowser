@@ -81,13 +81,190 @@ public final class SpectroscopyParser: Sendable {
         return ScanReport(items: output, issues: issues)
     }
 
+    public func scanFolderHeaders(
+        _ folder: URL,
+        maxConcurrency: Int = 6
+    ) async throws -> ScanReport<SpectroscopyFile> {
+        try Task.checkCancellation()
+        let urls = try FileManager.default.contentsOfDirectory(
+            at: folder,
+            includingPropertiesForKeys: [.contentModificationDateKey, .isRegularFileKey],
+            options: [.skipsHiddenFiles]
+        )
+        let spectroscopyURLs = urls
+            .filter { $0.pathExtension.lowercased() == "dat" }
+            .sorted(by: SXMScanPathOrdering.orderedBefore)
+        guard !spectroscopyURLs.isEmpty else {
+            return ScanReport(items: [], issues: [])
+        }
+
+        let concurrencyLimit = max(1, maxConcurrency)
+        var results = [Result<SpectroscopyFile, Error>?](
+            repeating: nil,
+            count: spectroscopyURLs.count
+        )
+
+        try await withThrowingTaskGroup(of: (Int, Result<SpectroscopyFile, Error>).self) { group in
+            var nextIndex = 0
+            let initialCount = min(concurrencyLimit, spectroscopyURLs.count)
+            for _ in 0..<initialCount {
+                let index = nextIndex
+                let url = spectroscopyURLs[index]
+                nextIndex += 1
+                group.addTask {
+                    try Task.checkCancellation()
+                    do {
+                        return (index, .success(try self.loadHeader(url)))
+                    } catch let error as CancellationError {
+                        throw error
+                    } catch {
+                        return (index, .failure(error))
+                    }
+                }
+            }
+
+            while let (completedIndex, result) = try await group.next() {
+                results[completedIndex] = result
+                if nextIndex < spectroscopyURLs.count {
+                    try Task.checkCancellation()
+                    let index = nextIndex
+                    let url = spectroscopyURLs[index]
+                    nextIndex += 1
+                    group.addTask {
+                        try Task.checkCancellation()
+                        do {
+                            return (index, .success(try self.loadHeader(url)))
+                        } catch let error as CancellationError {
+                            throw error
+                        } catch {
+                            return (index, .failure(error))
+                        }
+                    }
+                }
+            }
+        }
+
+        var output: [SpectroscopyFile] = []
+        var issues: [ScanIssue] = []
+        output.reserveCapacity(spectroscopyURLs.count)
+        for index in spectroscopyURLs.indices {
+            let url = spectroscopyURLs[index]
+            guard let result = results[index] else { continue }
+            switch result {
+            case .success(let file):
+                output.append(file)
+            case .failure(let error):
+                let badLineCount = (error as? SpectroscopyParserError)?.badLineCount
+                issues.append(
+                    ScanIssue(
+                        file: url,
+                        stage: .spectroscopyFile,
+                        reason: error.localizedDescription,
+                        badLineCount: badLineCount
+                    )
+                )
+            }
+        }
+        return ScanReport(items: output, issues: issues)
+    }
+
+    public func loadHeader(_ url: URL) throws -> SpectroscopyFile {
+        try Task.checkCancellation()
+        guard let handle = try? FileHandle(forReadingFrom: url) else {
+            throw SpectroscopyParserError.cannotRead(url)
+        }
+        defer { try? handle.close() }
+
+        let byteCount = try handle.seekToEnd()
+        guard byteCount <= Self.maximumFileByteCount else {
+            throw SpectroscopyParserError.fileTooLarge(
+                url,
+                byteCount: byteCount,
+                maximumByteCount: Self.maximumFileByteCount
+            )
+        }
+
+        try handle.seek(toOffset: 0)
+        let prefixLimit = min(Int(byteCount), Self.headerSniffByteCount)
+        let prefix = try readUpTo(handle, count: prefixLimit)
+        try Task.checkCancellation()
+
+        guard let markerRange = prefix.range(of: Self.dataMarkerBytes) else {
+            throw SpectroscopyParserError.missingData(url)
+        }
+        if prefix[..<markerRange.lowerBound].contains(0x00) {
+            throw SpectroscopyParserError.missingData(url)
+        }
+
+        let headerSlice = prefix[..<markerRange.lowerBound]
+        guard let headerText = decodeTextSlice(headerSlice) else {
+            throw SpectroscopyParserError.cannotRead(url)
+        }
+        try Task.checkCancellation()
+
+        guard let columnLine = firstNonEmptyLine(in: prefix[markerRange.upperBound...]) else {
+            throw SpectroscopyParserError.missingColumns(url)
+        }
+
+        let header = parseSpectroscopyHeader(headerText[...])
+        let columns = makeUniqueColumnNames(
+            trimTrailingEmptyColumns(splitSpectroscopyLineStrings(columnLine[...]))
+        )
+        guard columns.count >= 2 else {
+            throw SpectroscopyParserError.missingColumns(url)
+        }
+
+        let kind = spectroscopyKind(experiment: header["Experiment"], filename: url.lastPathComponent)
+        let xIndex = 0
+        let yIndex = preferredYColumn(for: kind, columns: columns)
+        guard yIndex < columns.count else {
+            throw SpectroscopyParserError.missingColumns(url)
+        }
+
+        let resourceValues = try? url.resourceValues(forKeys: [.contentModificationDateKey])
+        let modifiedTime = resourceValues?.contentModificationDate ?? Date.distantPast
+        let curve = SpectroscopyCurve(
+            filename: url.lastPathComponent,
+            modifiedTime: modifiedTime,
+            columns: columns,
+            valuesByColumn: [:],
+            x: [],
+            y: [],
+            isDataLoaded: false
+        )
+
+        return SpectroscopyFile(
+            path: url,
+            filename: url.lastPathComponent,
+            kind: kind,
+            experiment: header["Experiment"] ?? kind.label,
+            experimentIdentity: SpectroscopyExperimentIdentity.make(
+                experiment: header["Experiment"],
+                fallbackKind: kind
+            ),
+            modifiedTime: modifiedTime,
+            savedTime: parseSpectroscopyDate(header["Saved Date"]),
+            position: parsePosition(header),
+            xLabel: columns[xIndex],
+            yLabel: columns[yIndex],
+            colorIndex: stableSpectrumColorIndex(for: url.lastPathComponent),
+            curve: curve
+        )
+    }
+
     public func loadFile(_ url: URL) throws -> SpectroscopyFile {
         try Task.checkCancellation()
         return try loadFileWithDiagnostics(url).file
     }
 
+    public func loadCurveData(for file: SpectroscopyFile) throws -> SpectroscopyCurve {
+        try Task.checkCancellation()
+        return try loadFileWithDiagnostics(file.path, curveID: file.curve.id).file.curve
+    }
+
     private func loadFileWithDiagnostics(
-        _ url: URL
+        _ url: URL,
+        curveID: UUID = UUID()
     ) throws -> (file: SpectroscopyFile, badLineCount: Int) {
         try Task.checkCancellation()
         guard let handle = try? FileHandle(forReadingFrom: url) else {
@@ -139,19 +316,71 @@ public final class SpectroscopyParser: Sendable {
             throw SpectroscopyParserError.missingData(url)
         }
 
-        let headerText = String(text[..<dataRange.lowerBound])
-        let dataText = String(text[dataRange.upperBound...])
-        let header = parseSpectroscopyHeader(headerText)
-        let dataLines = dataText
-            .split(whereSeparator: \.isNewline)
-            .map { String($0).trimmingCharacters(in: .whitespacesAndNewlines) }
-            .filter { !$0.isEmpty }
-        guard let columnLine = dataLines.first else {
-            throw SpectroscopyParserError.missingColumns(url)
+        let headerSlice = text[..<dataRange.lowerBound]
+        let dataSlice = text[dataRange.upperBound...]
+        let header = parseSpectroscopyHeader(headerSlice)
+
+        var columns: [String]?
+        var columnBuffers: [[Double]] = []
+        var rowCells: [Substring] = []
+        var rowValues: [Double] = []
+        var badLineCount = 0
+        var rowLineIndex = 0
+
+        for rawLine in dataSlice.split(whereSeparator: \.isNewline) {
+            let line = trimmingWhitespace(rawLine)
+            guard !line.isEmpty else { continue }
+
+            guard let resolvedColumns = columns else {
+                let parsedColumns = makeUniqueColumnNames(
+                    trimTrailingEmptyColumns(splitSpectroscopyLineStrings(line))
+                )
+                guard parsedColumns.count >= 2 else {
+                    throw SpectroscopyParserError.missingColumns(url)
+                }
+                columns = parsedColumns
+                let estimatedRows = max(
+                    16,
+                    dataSlice.utf8.count / max(1, parsedColumns.count * 12)
+                )
+                columnBuffers = Array(repeating: [], count: parsedColumns.count)
+                for columnIndex in columnBuffers.indices {
+                    columnBuffers[columnIndex].reserveCapacity(estimatedRows)
+                }
+                rowCells.reserveCapacity(parsedColumns.count)
+                rowValues = [Double](repeating: 0, count: parsedColumns.count)
+                continue
+            }
+
+            if rowLineIndex.isMultiple(of: 256) {
+                try Task.checkCancellation()
+            }
+            rowLineIndex += 1
+
+            splitSpectroscopyLine(line, into: &rowCells)
+            guard rowCells.count == resolvedColumns.count else {
+                badLineCount += 1
+                continue
+            }
+
+            var isValidRow = true
+            for index in resolvedColumns.indices {
+                guard let value = parseSpectroscopyCell(rowCells[index]) else {
+                    isValidRow = false
+                    break
+                }
+                rowValues[index] = value
+            }
+            guard isValidRow else {
+                badLineCount += 1
+                continue
+            }
+            for index in resolvedColumns.indices {
+                columnBuffers[index].append(rowValues[index])
+            }
         }
 
-        let columns = makeUniqueColumnNames(trimTrailingEmptyColumns(splitSpectroscopyLine(columnLine)))
-        guard columns.count >= 2 else {
+        guard let columns else {
             throw SpectroscopyParserError.missingColumns(url)
         }
 
@@ -162,39 +391,9 @@ public final class SpectroscopyParser: Sendable {
             throw SpectroscopyParserError.missingColumns(url)
         }
 
-        var valuesByColumn = Dictionary(uniqueKeysWithValues: columns.map { ($0, [Double]()) })
-        var badLineCount = 0
-        for (lineIndex, line) in dataLines.dropFirst().enumerated() {
-            if lineIndex.isMultiple(of: 256) {
-                try Task.checkCancellation()
-            }
-            let values = splitSpectroscopyLine(line)
-            guard values.count == columns.count else {
-                badLineCount += 1
-                continue
-            }
-            var parsedValues: [Double] = []
-            parsedValues.reserveCapacity(columns.count)
-            var isValidRow = true
-            for index in columns.indices {
-                guard let value = parseSpectroscopyCell(values[index]) else {
-                    isValidRow = false
-                    break
-                }
-                parsedValues.append(value)
-            }
-            guard isValidRow else {
-                badLineCount += 1
-                continue
-            }
-            for (index, column) in columns.enumerated() {
-                valuesByColumn[column, default: []].append(parsedValues[index])
-            }
-        }
         try Task.checkCancellation()
         let resolvedPair = bestPlottableColumnPair(
-            columns: columns,
-            valuesByColumn: valuesByColumn,
+            columnBuffers: columnBuffers,
             preferredXIndex: xIndex,
             preferredYIndex: yIndex
         )
@@ -209,22 +408,25 @@ public final class SpectroscopyParser: Sendable {
         let resolvedXIndex = resolvedPair.xIndex
         let resolvedYIndex = resolvedPair.yIndex
         let defaultFinitePairs = SpectroscopyCurve.finitePoints(
-            xs: valuesByColumn[columns[resolvedXIndex]] ?? [],
-            ys: valuesByColumn[columns[resolvedYIndex]] ?? []
+            xs: columnBuffers[resolvedXIndex],
+            ys: columnBuffers[resolvedYIndex]
         )
         let xs = defaultFinitePairs.map(\.x)
         let ys = defaultFinitePairs.map(\.y)
+        let valuesByColumn = Dictionary(uniqueKeysWithValues: zip(columns, columnBuffers))
         let resourceValues = try? url.resourceValues(forKeys: [.contentModificationDateKey])
         let modifiedTime = resourceValues?.contentModificationDate ?? Date.distantPast
         let xLabel = columns[resolvedXIndex]
         let yLabel = columns[resolvedYIndex]
         let curve = SpectroscopyCurve(
+            id: curveID,
             filename: url.lastPathComponent,
             modifiedTime: modifiedTime,
             columns: columns,
             valuesByColumn: valuesByColumn,
             x: xs,
-            y: ys
+            y: ys,
+            isDataLoaded: true
         )
 
         return (
@@ -251,6 +453,35 @@ public final class SpectroscopyParser: Sendable {
     }
 }
 
+private func decodeTextSlice(_ slice: Data.SubSequence) -> String? {
+    let data = Data(slice)
+    return String(data: data, encoding: .utf8) ?? String(data: data, encoding: .isoLatin1)
+}
+
+private func firstNonEmptyLine(in slice: Data.SubSequence) -> String? {
+    var cursor = slice.startIndex
+    while cursor < slice.endIndex {
+        let lineStart = cursor
+        while cursor < slice.endIndex,
+              slice[cursor] != 0x0A,
+              slice[cursor] != 0x0D {
+            cursor = slice.index(after: cursor)
+        }
+        let lineEnd = cursor
+        while cursor < slice.endIndex,
+              (slice[cursor] == 0x0A || slice[cursor] == 0x0D) {
+            cursor = slice.index(after: cursor)
+        }
+        if lineStart < lineEnd, let decoded = decodeTextSlice(slice[lineStart..<lineEnd]) {
+            let trimmed = trimmingWhitespace(decoded[...])
+            if !trimmed.isEmpty {
+                return String(trimmed)
+            }
+        }
+    }
+    return nil
+}
+
 private func finitePointPairCount(xs: [Double], ys: [Double]) -> Int {
     var count = 0
     for (x, y) in zip(xs, ys) where x.isFinite && y.isFinite {
@@ -260,14 +491,14 @@ private func finitePointPairCount(xs: [Double], ys: [Double]) -> Int {
 }
 
 private func bestPlottableColumnPair(
-    columns: [String],
-    valuesByColumn: [String: [Double]],
+    columnBuffers: [[Double]],
     preferredXIndex: Int,
     preferredYIndex: Int
 ) -> (xIndex: Int, yIndex: Int, pairCount: Int) {
-    let preferredXs = valuesByColumn[columns[preferredXIndex]] ?? []
-    let preferredYs = valuesByColumn[columns[preferredYIndex]] ?? []
-    let preferredCount = finitePointPairCount(xs: preferredXs, ys: preferredYs)
+    let preferredCount = finitePointPairCount(
+        xs: columnBuffers[preferredXIndex],
+        ys: columnBuffers[preferredYIndex]
+    )
     if preferredCount >= 2 {
         return (preferredXIndex, preferredYIndex, preferredCount)
     }
@@ -276,13 +507,13 @@ private func bestPlottableColumnPair(
     var bestY = preferredYIndex
     var bestCount = preferredCount
 
-    for candidateX in columns.indices {
-        let xs = valuesByColumn[columns[candidateX]] ?? []
-        for candidateY in columns.indices where candidateY != candidateX {
+    for candidateX in columnBuffers.indices {
+        let xs = columnBuffers[candidateX]
+        for candidateY in columnBuffers.indices where candidateY != candidateX {
             if candidateX == preferredXIndex && candidateY == preferredYIndex {
                 continue
             }
-            let ys = valuesByColumn[columns[candidateY]] ?? []
+            let ys = columnBuffers[candidateY]
             let pairCount = finitePointPairCount(xs: xs, ys: ys)
             if pairCount >= 2 {
                 return (candidateX, candidateY, pairCount)
@@ -298,22 +529,68 @@ private func bestPlottableColumnPair(
     return (bestX, bestY, bestCount)
 }
 
-private func parseSpectroscopyHeader(_ text: String) -> [String: String] {
+private func parseSpectroscopyHeader(_ text: Substring) -> [String: String] {
     var header: [String: String] = [:]
-    for rawLine in text.split(whereSeparator: \.isNewline).map(String.init) {
-        let parts = splitSpectroscopyLine(rawLine)
-        guard parts.count >= 2 else { continue }
-        header[parts[0]] = parts[1]
+    var cells: [Substring] = []
+    for rawLine in text.split(whereSeparator: \.isNewline) {
+        splitSpectroscopyLine(rawLine, into: &cells)
+        guard cells.count >= 2 else { continue }
+        header[String(cells[0])] = String(cells[1])
     }
     return header
 }
 
-private func splitSpectroscopyLine(_ line: String) -> [String] {
-    if line.contains("\t") {
-        return line.split(separator: "\t", omittingEmptySubsequences: false)
-            .map { String($0).trimmingCharacters(in: .whitespacesAndNewlines) }
+@inline(__always)
+private func trimmingWhitespace(_ slice: Substring) -> Substring {
+    var start = slice.startIndex
+    var end = slice.endIndex
+    while start < end, slice[start].isWhitespace {
+        start = slice.index(after: start)
     }
-    return line.split(whereSeparator: \.isWhitespace).map(String.init)
+    while end > start {
+        let previous = slice.index(before: end)
+        guard slice[previous].isWhitespace else { break }
+        end = previous
+    }
+    return slice[start..<end]
+}
+
+private func splitSpectroscopyLine(
+    _ line: Substring,
+    into cells: inout [Substring]
+) {
+    cells.removeAll(keepingCapacity: true)
+    if line.contains("\t") {
+        var start = line.startIndex
+        while true {
+            if let tabIndex = line[start...].firstIndex(of: "\t") {
+                cells.append(trimmingWhitespace(line[start..<tabIndex]))
+                start = line.index(after: tabIndex)
+            } else {
+                cells.append(trimmingWhitespace(line[start...]))
+                break
+            }
+        }
+        return
+    }
+    var index = line.startIndex
+    while index < line.endIndex {
+        while index < line.endIndex, line[index].isWhitespace {
+            index = line.index(after: index)
+        }
+        guard index < line.endIndex else { break }
+        let tokenStart = index
+        while index < line.endIndex, !line[index].isWhitespace {
+            index = line.index(after: index)
+        }
+        cells.append(line[tokenStart..<index])
+    }
+}
+
+private func splitSpectroscopyLineStrings(_ line: Substring) -> [String] {
+    var cells: [Substring] = []
+    splitSpectroscopyLine(line, into: &cells)
+    return cells.map(String.init)
 }
 
 private func makeUniqueColumnNames(_ columns: [String]) -> [String] {
@@ -399,46 +676,82 @@ private func parseSpectroscopyDate(_ value: String?) -> Date? {
 
 private func readUpTo(_ handle: FileHandle, count: Int) throws -> Data {
     guard count > 0 else { return Data() }
-    return try handle.read(upToCount: count) ?? Data()
+    var buffer = Data()
+    buffer.reserveCapacity(count)
+    while buffer.count < count {
+        try Task.checkCancellation()
+        let chunk = try handle.read(upToCount: count - buffer.count) ?? Data()
+        if chunk.isEmpty { break }
+        buffer.append(chunk)
+    }
+    return buffer
+}
+
+@inline(__always)
+private func isCaseInsensitiveNA(_ slice: Substring) -> Bool {
+    var bytes = slice.utf8.makeIterator()
+    guard let b0 = bytes.next(), (b0 == 0x4E || b0 == 0x6E),
+          let b1 = bytes.next(), b1 == 0x2F,
+          let b2 = bytes.next(), (b2 == 0x41 || b2 == 0x61),
+          bytes.next() == nil else {
+        return false
+    }
+    return true
+}
+
+@inline(__always)
+private func siMultiplier(for suffix: Character) -> Double? {
+    switch suffix {
+    case "f": 1e-15
+    case "p": 1e-12
+    case "n": 1e-9
+    case "u", "µ": 1e-6
+    case "m": 1e-3
+    case "k": 1e3
+    case "M": 1e6
+    case "G": 1e9
+    default: nil
+    }
+}
+
+@inline(__always)
+private func parseScaledEngineeringSuffix(_ trimmed: Substring) -> Double? {
+    guard let suffix = trimmed.last, let multiplier = siMultiplier(for: suffix) else {
+        return nil
+    }
+    let numberPart = trimmingWhitespace(trimmed.dropLast())
+    guard let value = Double(numberPart) else { return nil }
+    let scaled = value * multiplier
+    return scaled.isFinite ? scaled : nil
 }
 
 func parseSpectroscopyCell(_ raw: String) -> Double? {
-    if let finite = parseEngineeringDouble(raw) {
-        return finite
-    }
-    let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+    parseSpectroscopyCell(raw[...])
+}
+
+private func parseSpectroscopyCell(_ raw: Substring) -> Double? {
+    let trimmed = trimmingWhitespace(raw)
     guard !trimmed.isEmpty else { return nil }
-    if trimmed.uppercased() == "N/A" {
+    if let direct = Double(trimmed) {
+        return direct.isFinite ? direct : .nan
+    }
+    if isCaseInsensitiveNA(trimmed) {
         return .nan
     }
-    if let parsed = Double(trimmed), !parsed.isFinite {
-        return .nan
-    }
-    return nil
+    return parseScaledEngineeringSuffix(trimmed)
 }
 
 public func parseEngineeringDouble(_ raw: String) -> Double? {
-    let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-    guard !trimmed.isEmpty, trimmed.uppercased() != "N/A" else { return nil }
-    let normalized = trimmed.replacingOccurrences(of: "E", with: "e")
-    let multipliers: [(String, Double)] = [
-        ("f", 1e-15), ("p", 1e-12), ("n", 1e-9), ("u", 1e-6), ("µ", 1e-6),
-        ("m", 1e-3), ("k", 1e3), ("M", 1e6), ("G", 1e9)
-    ]
-    if let direct = Double(normalized) {
+    parseEngineeringDouble(raw[...])
+}
+
+private func parseEngineeringDouble(_ raw: Substring) -> Double? {
+    let trimmed = trimmingWhitespace(raw)
+    guard !trimmed.isEmpty, !isCaseInsensitiveNA(trimmed) else { return nil }
+    if let direct = Double(trimmed) {
         return direct.isFinite ? direct : nil
     }
-    for (suffix, multiplier) in multipliers {
-        if normalized.hasSuffix(suffix) {
-            let numberPart = normalized.dropLast(suffix.count)
-                .trimmingCharacters(in: .whitespacesAndNewlines)
-            if let value = Double(numberPart) {
-                let scaled = value * multiplier
-                return scaled.isFinite ? scaled : nil
-            }
-        }
-    }
-    return nil
+    return parseScaledEngineeringSuffix(trimmed)
 }
 
 private func stableSpectrumColorIndex(for filename: String) -> Int {

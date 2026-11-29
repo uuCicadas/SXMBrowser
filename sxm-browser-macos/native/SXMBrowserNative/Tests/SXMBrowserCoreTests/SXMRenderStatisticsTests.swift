@@ -113,3 +113,70 @@ func matrixStatisticsUseNumericallyStableVariance() throws {
     #expect(abs(statistics.mean - expectedMean) < 0.000_01)
     #expect(abs(statistics.std - expectedStandardDeviation) < 0.000_001)
 }
+
+private func referencePercentile(_ sorted: [Float], _ p: Double) -> Double {
+    if sorted.count == 1 { return Double(sorted[0]) }
+    let pos = (p / 100) * Double(sorted.count - 1)
+    let lo = Int(floor(pos))
+    let hi = Int(ceil(pos))
+    if lo == hi { return Double(sorted[lo]) }
+    let t = pos - Double(lo)
+    return Double(sorted[lo]) * (1 - t) + Double(sorted[hi]) * t
+}
+
+@Test
+func fastMinMaxMatchesStatisticsMinMaxAndRespectsCancellation() throws {
+    let mixed = Matrix(
+        width: 4,
+        height: 2,
+        values: [-42.5, .nan, 0, .infinity, 19.25, -.infinity, -42.5, 3]
+    )
+    let minMax = try #require(SXMRenderer.fastMinMax(mixed))
+    let stats = try #require(SXMRenderer.statistics(mixed))
+    #expect(minMax.vmin == stats.min)
+    #expect(minMax.vmax == stats.max)
+    #expect(minMax.vmin == -42.5)
+    #expect(minMax.vmax == 19.25)
+
+    let empty = Matrix(width: 0, height: 0, values: [])
+    #expect(SXMRenderer.fastMinMax(empty) == nil)
+
+    let allNonFinite = Matrix(width: 2, height: 1, values: [.nan, .infinity])
+    #expect(SXMRenderer.fastMinMax(allNonFinite) == nil)
+
+    var threwCancel = false
+    do {
+        _ = try SXMRenderer.fastMinMax(mixed, cancellation: CancellationCheckpoint {
+            throw CancellationError()
+        })
+    } catch is CancellationError {
+        threwCancel = true
+    }
+    #expect(threwCancel)
+}
+
+@Test
+func quickSelectPercentilesMatchSortedLinearInterpolationAcrossEdgeCases() throws {
+    let cases: [[Float]] = [
+        [7.5],
+        [10, 20],
+        [30, 10, 20],
+        [40, 10, 30, 20],
+        Array(repeating: 5.25, count: 100),
+        (0..<101).map(Float.init),
+        (0..<257).reversed().map(Float.init),
+        (0..<10_000).map { Float((($0 * 73) % 97) - 48) },
+        [10, .nan, -5, .infinity, 2, 100, -.infinity, 15, 7, 3],
+    ]
+
+    for values in cases {
+        let matrix = Matrix(width: values.count, height: 1, values: values)
+        let stats = try #require(SXMRenderer.statistics(matrix))
+        let sorted = values.filter(\.isFinite).sorted()
+        #expect(stats.count == sorted.count)
+        #expect(stats.min == Double(sorted[0]))
+        #expect(stats.max == Double(sorted[sorted.count - 1]))
+        #expect(stats.p1 == referencePercentile(sorted, 1))
+        #expect(stats.p99 == referencePercentile(sorted, 99))
+    }
+}
