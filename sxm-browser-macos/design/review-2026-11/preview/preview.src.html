@@ -1,0 +1,59 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>SXM Browser (macOS) · UI/配色审查与优化预览</title>
+  <style>
+/*__SXM_PREVIEW_CSS__*/
+  </style>
+</head>
+<body>
+  <div class="page-shell">
+    <header class="control-bar" id="controlBar">
+      <div class="control-brand">
+        <span>SXM Browser · macOS UI/配色预览</span>
+        <span class="tag-pill" id="datasetSummaryBadge">9 SXM · 18 DAT</span>
+      </div>
+      <div class="control-groups">
+        <div class="ctrl-group">
+          <span class="ctrl-label">方案</span>
+          <div class="seg" id="segScheme">
+            <button type="button" data-val="current">现状</button>
+            <button type="button" data-val="proposed" class="active">优化方案</button>
+          </div>
+        </div>
+        <div class="ctrl-group">
+          <span class="ctrl-label">外观</span>
+          <div class="seg" id="segTheme">
+            <button type="button" data-val="light">浅色</button>
+            <button type="button" data-val="dark" class="active">深色</button>
+          </div>
+        </div>
+        <div class="ctrl-group">
+          <span class="ctrl-label">视图</span>
+          <div class="seg" id="segView">
+            <button type="button" data-val="grid" class="active">Grid</button>
+            <button type="button" data-val="single">Single</button>
+          </div>
+        </div>
+        <button type="button" class="toggle-chip" id="btnAnnotate">
+          <span class="dot"></span>
+          <span>标注问题</span>
+        </button>
+      </div>
+    </header>
+
+    <main id="windowMount" class="mac-window-frame"></main>
+
+    <section class="token-panel" id="tokenPanel"></section>
+  </div>
+
+  <script>
+/*__SXM_PREVIEW_DATA__*/
+  </script>
+  <script>
+/*__SXM_PREVIEW_SCRIPT__*/
+  </script>
+</body>
+</html>
