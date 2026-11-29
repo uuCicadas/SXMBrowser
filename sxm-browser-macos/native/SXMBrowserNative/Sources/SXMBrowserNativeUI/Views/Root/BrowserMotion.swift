@@ -1,20 +1,28 @@
 import SwiftUI
 
 /// Motion belongs to discrete UI feedback, never to live scientific data or gestures.
-enum BrowserMotion {
+enum BrowserMotion: Equatable, Sendable {
     case feedback
     case navigation
     case disclosure
+
+    var duration: TimeInterval {
+        switch self {
+        case .feedback: 0.12
+        case .navigation: 0.18
+        case .disclosure: 0.20
+        }
+    }
 
     func animation(reduceMotion: Bool) -> Animation? {
         guard !reduceMotion else { return nil }
         switch self {
         case .feedback:
-            return .easeOut(duration: 0.12)
+            return .easeOut(duration: duration)
         case .navigation:
-            return .easeInOut(duration: 0.18)
+            return .easeInOut(duration: duration)
         case .disclosure:
-            return .easeInOut(duration: 0.20)
+            return .easeInOut(duration: duration)
         }
     }
 

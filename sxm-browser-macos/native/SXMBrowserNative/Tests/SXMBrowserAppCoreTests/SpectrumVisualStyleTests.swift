@@ -2,27 +2,46 @@ import Testing
 @testable import SXMBrowserAppCore
 
 @Test
-func spectrumPaletteUsesExactStableOkabeItoRGBValuesWithoutYellow() {
-    let expected = [
+func spectrumLightAndDarkPalettesUseExactHighContrastValuesAndMeetWCAG() {
+    let expectedLight = [
         SpectrumRGBColor(red: 0x00, green: 0x72, blue: 0xB2),
-        SpectrumRGBColor(red: 0xD5, green: 0x5E, blue: 0x00),
-        SpectrumRGBColor(red: 0x00, green: 0x9E, blue: 0x73),
-        SpectrumRGBColor(red: 0xCC, green: 0x79, blue: 0xA7),
-        SpectrumRGBColor(red: 0xE6, green: 0x9F, blue: 0x00),
+        SpectrumRGBColor(red: 0xC2, green: 0x4F, blue: 0x00),
+        SpectrumRGBColor(red: 0x00, green: 0x7A, blue: 0x5A),
+        SpectrumRGBColor(red: 0xB0, green: 0x4A, blue: 0x8C),
+        SpectrumRGBColor(red: 0xA8, green: 0x6E, blue: 0x00),
+        SpectrumRGBColor(red: 0x2B, green: 0x8C, blue: 0xC4),
+        SpectrumRGBColor(red: 0x1D, green: 0x1F, blue: 0x23),
+    ]
+    let expectedDark = [
         SpectrumRGBColor(red: 0x56, green: 0xB4, blue: 0xE9),
-        SpectrumRGBColor(red: 0x00, green: 0x00, blue: 0x00),
+        SpectrumRGBColor(red: 0xE6, green: 0x9F, blue: 0x00),
+        SpectrumRGBColor(red: 0x2B, green: 0xC5, blue: 0x9A),
+        SpectrumRGBColor(red: 0xE0, green: 0x8C, blue: 0xC0),
+        SpectrumRGBColor(red: 0xF0, green: 0xE4, blue: 0x42),
+        SpectrumRGBColor(red: 0x4E, green: 0x9B, blue: 0xDB),
+        SpectrumRGBColor(red: 0xE6, green: 0xE9, blue: 0xEE),
     ]
 
-    #expect(SpectrumVisualStyle.palette == expected)
+    #expect(SpectrumVisualStyle.lightPalette == expectedLight)
+    #expect(SpectrumVisualStyle.darkPalette == expectedDark)
+    #expect(SpectrumVisualStyle.palette == expectedLight)
     #expect(
-        !SpectrumVisualStyle.palette.contains(
-            SpectrumRGBColor(
-                red: 0xF0,
-                green: 0xE4,
-                blue: 0x42
-            )
+        !SpectrumVisualStyle.lightPalette.contains(
+            SpectrumRGBColor(red: 0xF0, green: 0xE4, blue: 0x42)
         )
     )
+
+    let whiteCanvas = SpectrumRGBColor(red: 0xFF, green: 0xFF, blue: 0xFF)
+    for color in SpectrumVisualStyle.lightPalette {
+        #expect(color.contrastRatio(against: whiteCanvas) >= 3.0)
+    }
+
+    let darkStage = SpectrumRGBColor(red: 0x16, green: 0x16, blue: 0x17)
+    let darkPlotCanvas = SpectrumRGBColor(red: 0x18, green: 0x18, blue: 0x1A)
+    for color in SpectrumVisualStyle.darkPalette {
+        #expect(color.contrastRatio(against: darkStage) >= 3.0)
+        #expect(color.contrastRatio(against: darkPlotCanvas) >= 3.0)
+    }
 }
 
 @Test
@@ -77,7 +96,15 @@ func firstTwentyEightSpectrumStylesAreUniqueAndExposeSlots() {
         #expect(style.patternIndex == index % 4)
         #expect(
             style.color
-                == SpectrumVisualStyle.palette[index % 7]
+                == SpectrumVisualStyle.lightPalette[index % 7]
+        )
+        #expect(
+            style.color(forDarkCanvas: false)
+                == SpectrumVisualStyle.lightPalette[index % 7]
+        )
+        #expect(
+            style.color(forDarkCanvas: true)
+                == SpectrumVisualStyle.darkPalette[index % 7]
         )
         #expect(
             style.pattern
