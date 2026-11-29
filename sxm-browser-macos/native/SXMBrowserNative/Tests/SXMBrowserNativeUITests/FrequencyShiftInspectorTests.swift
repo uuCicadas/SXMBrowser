@@ -178,17 +178,24 @@ func frequencyShiftBoundsLoadPerDirectionCacheHitsIgnoreScaleChangesAndInvalidat
     // Switching to Single mode and changing contrast scale must not alter raw matrix bounds.
     model.selectedDirection = .fwd
     model.setMode(.single)
-    for _ in 0..<50 where model.selectedStats == nil {
-        await Task.yield()
+    for _ in 0..<200 where model.selectedStats == nil || model.viewer.isRendering {
+        try? await Task.sleep(for: .milliseconds(5))
     }
     model.updateScale(min: -5.0, max: 0.0)
     model.setPercentileScale()
+    for _ in 0..<200 where model.viewer.isRendering {
+        try? await Task.sleep(for: .milliseconds(5))
+    }
     let singleFwdBounds = try #require(await model.loadFrequencyShiftBounds(for: file, key: gridFwdKey))
     #expect(singleFwdBounds == gridFwdBounds)
 
     // removeCachedData invalidates both matrix cache and bounds cache for that path.
     model.removeCachedData(for: file.path)
     #expect(model.cachedFrequencyShiftBounds(for: gridFwdKey) == nil)
+    // Drain RenderCoordinator.removeMatrixEntries(forStandardizedPath:)'s unstructured Task before reloading.
+    for _ in 0..<5 {
+        try? await Task.sleep(for: .milliseconds(10))
+    }
     let reloadedFwdBounds = try #require(await model.loadFrequencyShiftBounds(for: file, key: gridFwdKey))
     #expect(reloadedFwdBounds == gridFwdBounds)
     #expect(await recorder.count(for: fwdKey) == 2)

@@ -25,33 +25,67 @@ struct MainImageView: View {
         .browserMotion(.disclosure, value: model.selectionActionPresentation.placement)
         .background(AppTheme.page)
         .overlay {
-            KeyboardCommandOverlay { command in
-                switch command {
-                case .move(
-                    let direction,
-                    let extendingSelection
-                ):
-                    model.moveSelectionForArrow(
-                        direction,
-                        extendingSelection:
-                            extendingSelection
-                    )
-                    return true
-                case .openSelection:
-                    guard model.mode == .grid,
-                          model.selectedFile != nil else {
-                        return false
+            KeyboardCommandOverlay(
+                onCommand: { command in
+                    switch command {
+                    case .move(
+                        let direction,
+                        let extendingSelection,
+                        let isRepeat
+                    ):
+                        model.moveSelectionForArrow(
+                            direction,
+                            extendingSelection: extendingSelection,
+                            isRepeat: isRepeat
+                        )
+                        return true
+                    case .openSelection:
+                        guard model.mode == .grid,
+                              model.selectedFile != nil else {
+                            return false
+                        }
+                        model.setMode(.single)
+                        return true
+                    case .showGrid:
+                        guard model.mode == .single else {
+                            return false
+                        }
+                        model.setMode(.grid)
+                        return true
+                    case .jumpToStart:
+                        guard !model.visibleFiles.isEmpty else {
+                            return false
+                        }
+                        model.jumpToBoundary(start: true)
+                        return true
+                    case .jumpToEnd:
+                        guard !model.visibleFiles.isEmpty else {
+                            return false
+                        }
+                        model.jumpToBoundary(start: false)
+                        return true
+                    case .pageUp:
+                        guard !model.visibleFiles.isEmpty else {
+                            return false
+                        }
+                        model.stepPage(forward: false)
+                        return true
+                    case .pageDown:
+                        guard !model.visibleFiles.isEmpty else {
+                            return false
+                        }
+                        model.stepPage(forward: true)
+                        return true
+                    case .quickLook:
+                        return model.toggleQuickLookPreview()
                     }
-                    model.setMode(.single)
-                    return true
-                case .showGrid:
-                    guard model.mode == .single else {
-                        return false
-                    }
-                    model.setMode(.grid)
+                },
+                onZoomIn: {
+                    guard model.canZoomViewerIn else { return false }
+                    model.zoomViewerIn()
                     return true
                 }
-            }
+            )
         }
     }
 
@@ -341,6 +375,16 @@ struct BrowserToolbar: CustomizableToolbarContent {
 
                 Divider()
             }
+
+            Button {
+                _ = model.copySelectedImageToPasteboard()
+            } label: {
+                Label(
+                    "Copy Image",
+                    systemImage: "doc.on.doc"
+                )
+            }
+            .disabled(model.selectedImage == nil)
 
             Button {
                 model.exportPNG()
@@ -735,10 +779,12 @@ extension BrowserStateView where Actions == EmptyView {
 
 struct KeyboardCommandOverlay: NSViewRepresentable {
     let onCommand: (BrowserKeyboardCommand) -> Bool
+    var onZoomIn: (() -> Bool)? = nil
 
     func makeNSView(context: Context) -> KeyboardCommandCatcherView {
         let view = KeyboardCommandCatcherView()
         view.onCommand = onCommand
+        view.onZoomIn = onZoomIn
         return view
     }
 
@@ -747,6 +793,7 @@ struct KeyboardCommandOverlay: NSViewRepresentable {
         context: Context
     ) {
         nsView.onCommand = onCommand
+        nsView.onZoomIn = onZoomIn
     }
 
     static func dismantleNSView(
@@ -760,6 +807,7 @@ struct KeyboardCommandOverlay: NSViewRepresentable {
 @MainActor
 final class KeyboardCommandCatcherView: NSView {
     var onCommand: ((BrowserKeyboardCommand) -> Bool)?
+    var onZoomIn: (() -> Bool)?
     private var eventMonitor: Any?
 
     override var acceptsFirstResponder: Bool { true }
@@ -795,6 +843,10 @@ final class KeyboardCommandCatcherView: NSView {
         guard isEventForThisWindow(event) else {
             return false
         }
+        if isZoomInPlusKeyEquivalent(event),
+           !AppModel.isTextInputResponder(window?.firstResponder) {
+            return onZoomIn?() ?? false
+        }
         guard let command = BrowserKeyboardRouting.command(
             forMacVirtualKeyCode: event.keyCode,
             hasCommandModifiers:
@@ -802,11 +854,21 @@ final class KeyboardCommandCatcherView: NSView {
             isShiftPressed:
                 event.modifierFlags.contains(.shift),
             interactiveControlHasFocus:
-                interactiveControlHasFocus
+                interactiveControlHasFocus,
+            isRepeat: event.isARepeat
         ) else {
             return false
         }
         return onCommand?(command) ?? false
+    }
+
+    private func isZoomInPlusKeyEquivalent(_ event: NSEvent) -> Bool {
+        let cmdModifiers = event.modifierFlags.intersection([.command, .option, .control])
+        guard cmdModifiers == .command else { return false }
+        if event.charactersIgnoringModifiers == "+" {
+            return true
+        }
+        return event.keyCode == 24 && event.modifierFlags.contains(.shift)
     }
 
     private func isEventForThisWindow(_ event: NSEvent) -> Bool {
@@ -823,17 +885,27 @@ final class KeyboardCommandCatcherView: NSView {
     }
 
     private var interactiveControlHasFocus: Bool {
-        guard let firstResponder =
-            window?.firstResponder as? NSView else {
+        Self.shouldTreatFirstResponderAsInteractiveControl(window?.firstResponder)
+    }
+
+    internal static func shouldTreatFirstResponderAsInteractiveControl(
+        _ firstResponder: NSResponder?
+    ) -> Bool {
+        guard let view = firstResponder as? NSView else {
             return false
         }
-        var view: NSView? = firstResponder
-        while let current = view {
-            if current is NSTextView
-                || current is NSControl {
+        var current: NSView? = view
+        while let candidate = current {
+            if candidate is NSText {
                 return true
             }
-            view = current.superview
+            if candidate is NSTableView {
+                return false
+            }
+            if candidate is NSControl {
+                return true
+            }
+            current = candidate.superview
         }
         return false
     }
