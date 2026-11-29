@@ -575,3 +575,68 @@ func posixDateParserSupportsExplicitWallClockTimeZone() throws {
     let plusOneDate = try #require(plusOneParser.date(from: "2026-11-29 12:00:00"))
     #expect(utcDate.timeIntervalSince(plusOneDate) == 3_600)
 }
+
+@Test
+func validateCompletenessDetectsHalfWrittenAndValidFilesWithoutDecodingMatrices() throws {
+    let parser = SXMParser()
+    let validURL = try makeSXMFixture(
+        pixels: "2 2",
+        direction: "both",
+        samples: [1, 2, 3, 4, 5, 6, 7, 8]
+    )
+    defer { try? FileManager.default.removeItem(at: validURL) }
+    try parser.validateCompleteness(validURL)
+
+    let completeData = try Data(contentsOf: validURL)
+    let truncatedURL = FileManager.default.temporaryDirectory
+        .appendingPathComponent("sxm-half-written-\(UUID().uuidString).sxm")
+    try completeData.dropLast(1).write(to: truncatedURL)
+    defer { try? FileManager.default.removeItem(at: truncatedURL) }
+
+    #expect(
+        capturedParserError { try parser.validateCompleteness(truncatedURL) }
+            == .shortData(truncatedURL, expectedBytes: 32, availableBytes: 31)
+    )
+}
+
+@Test
+func multiChunkMatrixDecodeMatchesRowAndColumnFlipsAcrossAllOrientations() throws {
+    let width = 300
+    let height = 300
+    let total = width * height // 360,000 bytes > 256 KiB pread chunk buffer
+    let rawSamples = (0..<total).map { Float($0) * 0.25 }
+
+    for scanDir in ["down", "up"] {
+        let url = try makeSXMFixture(
+            pixels: "\(width) \(height)",
+            scanDir: scanDir,
+            samples: rawSamples + rawSamples,
+            channelRows: ["0\tZ\tm\tboth"]
+        )
+        defer { try? FileManager.default.removeItem(at: url) }
+
+        let parser = SXMParser()
+        try parser.validateCompleteness(url)
+        let metadata = try parser.loadMetadata(url)
+        let flipV = (scanDir == "up")
+
+        for (direction, flipH) in [(ScanDirection.fwd, false), (ScanDirection.bwd, true)] {
+            let matrix = try parser.loadMatrix(
+                metadata,
+                key: MatrixKey(channel: "Z", direction: direction)
+            )
+            #expect(matrix.width == width)
+            #expect(matrix.height == height)
+            #expect(matrix.values.count == total)
+
+            for y in [0, 1, height / 2, height - 2, height - 1] {
+                for x in [0, 1, width / 2, width - 2, width - 1] {
+                    let srcRow = flipV ? (height - 1 - y) : y
+                    let srcCol = flipH ? (width - 1 - x) : x
+                    let expected = rawSamples[srcRow * width + srcCol]
+                    #expect(matrix[x, y] == expected)
+                }
+            }
+        }
+    }
+}
