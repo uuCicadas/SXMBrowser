@@ -22,7 +22,14 @@ public struct ProcessedRenderConfiguration: Hashable, Sendable {
     }
 }
 
-public struct ImageRenderConfiguration: Hashable, Sendable {
+public protocol ProcessedRenderConfigurable: Hashable, Sendable {
+    var processed: ProcessedRenderConfiguration { get }
+    static func configuration(
+        from selection: SelectedRenderConfiguration
+    ) -> Self
+}
+
+public struct ImageRenderConfiguration: ProcessedRenderConfigurable {
     public let processed: ProcessedRenderConfiguration
     public let palette: PaletteName
     public let invert: Bool
@@ -39,9 +46,15 @@ public struct ImageRenderConfiguration: Hashable, Sendable {
         self.invert = invert
         self.scale = scale
     }
+
+    public static func configuration(
+        from selection: SelectedRenderConfiguration
+    ) -> ImageRenderConfiguration {
+        selection.imageConfiguration
+    }
 }
 
-public struct HistogramRenderConfiguration: Hashable, Sendable {
+public struct HistogramRenderConfiguration: ProcessedRenderConfigurable {
     public let processed: ProcessedRenderConfiguration
     public let bins: Int
 
@@ -51,6 +64,12 @@ public struct HistogramRenderConfiguration: Hashable, Sendable {
     ) {
         self.processed = processed
         self.bins = bins
+    }
+
+    public static func configuration(
+        from selection: SelectedRenderConfiguration
+    ) -> HistogramRenderConfiguration {
+        selection.histogramConfiguration
     }
 }
 
@@ -122,17 +141,20 @@ public struct ProcessedRenderKey<ID: Hashable & Sendable>: Hashable, Sendable {
     }
 }
 
-public struct RenderRequestIdentity<ID: Hashable & Sendable>: Hashable, Sendable {
+public struct RequestIdentity<
+    ID: Hashable & Sendable,
+    Configuration: ProcessedRenderConfigurable
+>: Hashable, Sendable {
     public let requestID: UUID
     public let datasetRevision: UUID
     public let fileID: ID
-    public let configuration: ImageRenderConfiguration
+    public let configuration: Configuration
 
     public init(
         requestID: UUID = UUID(),
         datasetRevision: UUID,
         fileID: ID,
-        configuration: ImageRenderConfiguration
+        configuration: Configuration
     ) {
         self.requestID = requestID
         self.datasetRevision = datasetRevision
@@ -149,9 +171,12 @@ public struct RenderRequestIdentity<ID: Hashable & Sendable>: Hashable, Sendable
     }
 }
 
-public struct RenderRequestGate<ID: Hashable & Sendable>: Sendable {
+public struct RequestGate<
+    ID: Hashable & Sendable,
+    Configuration: ProcessedRenderConfigurable
+>: Sendable {
     public private(set) var datasetRevision: UUID
-    public private(set) var activeRequest: RenderRequestIdentity<ID>?
+    public private(set) var activeRequest: RequestIdentity<ID, Configuration>?
 
     public init(datasetRevision: UUID = UUID()) {
         self.datasetRevision = datasetRevision
@@ -162,12 +187,12 @@ public struct RenderRequestGate<ID: Hashable & Sendable>: Sendable {
         fileID: ID,
         configuration: SelectedRenderConfiguration,
         requestID: UUID = UUID()
-    ) -> RenderRequestIdentity<ID> {
-        let request = RenderRequestIdentity(
+    ) -> RequestIdentity<ID, Configuration> {
+        let request = RequestIdentity<ID, Configuration>(
             requestID: requestID,
             datasetRevision: datasetRevision,
             fileID: fileID,
-            configuration: configuration.imageConfiguration
+            configuration: Configuration.configuration(from: configuration)
         )
         activeRequest = request
         return request
@@ -183,79 +208,7 @@ public struct RenderRequestGate<ID: Hashable & Sendable>: Sendable {
     }
 
     public func accepts(
-        _ request: RenderRequestIdentity<ID>,
-        currentFileID: ID?,
-        currentConfiguration: SelectedRenderConfiguration
-    ) -> Bool {
-        activeRequest == request
-            && request.datasetRevision == datasetRevision
-            && request.fileID == currentFileID
-            && request.configuration == currentConfiguration.imageConfiguration
-    }
-}
-
-public struct HistogramRequestIdentity<ID: Hashable & Sendable>: Hashable, Sendable {
-    public let requestID: UUID
-    public let datasetRevision: UUID
-    public let fileID: ID
-    public let configuration: HistogramRenderConfiguration
-
-    public init(
-        requestID: UUID = UUID(),
-        datasetRevision: UUID,
-        fileID: ID,
-        configuration: HistogramRenderConfiguration
-    ) {
-        self.requestID = requestID
-        self.datasetRevision = datasetRevision
-        self.fileID = fileID
-        self.configuration = configuration
-    }
-
-    public var processedKey: ProcessedRenderKey<ID> {
-        ProcessedRenderKey(
-            datasetRevision: datasetRevision,
-            fileID: fileID,
-            configuration: configuration.processed
-        )
-    }
-}
-
-public struct HistogramRequestGate<ID: Hashable & Sendable>: Sendable {
-    public private(set) var datasetRevision: UUID
-    public private(set) var activeRequest: HistogramRequestIdentity<ID>?
-
-    public init(datasetRevision: UUID = UUID()) {
-        self.datasetRevision = datasetRevision
-        activeRequest = nil
-    }
-
-    public mutating func begin(
-        fileID: ID,
-        configuration: SelectedRenderConfiguration,
-        requestID: UUID = UUID()
-    ) -> HistogramRequestIdentity<ID> {
-        let request = HistogramRequestIdentity(
-            requestID: requestID,
-            datasetRevision: datasetRevision,
-            fileID: fileID,
-            configuration: configuration.histogramConfiguration
-        )
-        activeRequest = request
-        return request
-    }
-
-    public mutating func invalidate() {
-        activeRequest = nil
-    }
-
-    public mutating func beginNewDataset(revision: UUID = UUID()) {
-        datasetRevision = revision
-        activeRequest = nil
-    }
-
-    public func accepts(
-        _ request: HistogramRequestIdentity<ID>,
+        _ request: RequestIdentity<ID, Configuration>,
         currentFileID: ID?,
         currentConfiguration: SelectedRenderConfiguration
     ) -> Bool {
@@ -263,6 +216,15 @@ public struct HistogramRequestGate<ID: Hashable & Sendable>: Sendable {
             && request.datasetRevision == datasetRevision
             && request.fileID == currentFileID
             && request.configuration
-                == currentConfiguration.histogramConfiguration
+                == Configuration.configuration(from: currentConfiguration)
     }
 }
+
+public typealias RenderRequestIdentity<ID: Hashable & Sendable> =
+    RequestIdentity<ID, ImageRenderConfiguration>
+public typealias RenderRequestGate<ID: Hashable & Sendable> =
+    RequestGate<ID, ImageRenderConfiguration>
+public typealias HistogramRequestIdentity<ID: Hashable & Sendable> =
+    RequestIdentity<ID, HistogramRenderConfiguration>
+public typealias HistogramRequestGate<ID: Hashable & Sendable> =
+    RequestGate<ID, HistogramRenderConfiguration>

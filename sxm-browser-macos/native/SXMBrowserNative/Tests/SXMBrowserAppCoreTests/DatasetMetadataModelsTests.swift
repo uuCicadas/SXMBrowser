@@ -304,6 +304,83 @@ func decodingRunsSchemaAndPathValidation() throws {
 }
 
 @Test
+func missingOrNullArrayFieldsDefaultToEmptyForForwardCompatibility() throws {
+    let decoder = JSONDecoder.configuredForMetadataTests()
+
+    let missingArraysDocument = Data(
+        """
+        {
+          "schemaVersion": 1,
+          "datasets": [
+            {
+              "id": "11111111-1111-1111-1111-111111111111",
+              "lastKnownPath": "/Volumes/Data",
+              "tags": [
+                {
+                  "id": "22222222-2222-2222-2222-222222222222",
+                  "name": "Keep"
+                },
+                {
+                  "id": "33333333-3333-3333-3333-333333333333",
+                  "name": "NullPaths",
+                  "sxmPaths": null
+                }
+              ],
+              "manualAssociations": null,
+              "updatedAt": 1700000000000
+            }
+          ]
+        }
+        """.utf8
+    )
+    let decodedRecordDoc = try decoder.decode(
+        DatasetMetadataDocumentV1.self,
+        from: missingArraysDocument
+    )
+    #expect(decodedRecordDoc.datasets.count == 1)
+    #expect(decodedRecordDoc.datasets[0].tags.count == 2)
+    #expect(decodedRecordDoc.datasets[0].tags[0].sxmPaths.isEmpty)
+    #expect(decodedRecordDoc.datasets[0].tags[1].sxmPaths.isEmpty)
+    #expect(decodedRecordDoc.datasets[0].manualAssociations.isEmpty)
+    #expect(decodedRecordDoc.datasets[0].hiddenDATPaths.isEmpty)
+    #expect(decodedRecordDoc.datasets[0].spectrumAxisPreferences.isEmpty)
+
+    let missingDatasetsDoc = try decoder.decode(
+        DatasetMetadataDocumentV1.self,
+        from: Data(#"{"schemaVersion":1}"#.utf8)
+    )
+    #expect(missingDatasetsDoc.datasets.isEmpty)
+
+    let nullDatasetsDoc = try decoder.decode(
+        DatasetMetadataDocumentV1.self,
+        from: Data(#"{"schemaVersion":1,"datasets":null}"#.utf8)
+    )
+    #expect(nullDatasetsDoc.datasets.isEmpty)
+
+    let wrongTagsType = Data(
+        """
+        {
+          "schemaVersion": 1,
+          "datasets": [
+            {
+              "id": "11111111-1111-1111-1111-111111111111",
+              "lastKnownPath": "/Volumes/Data",
+              "tags": {},
+              "updatedAt": 1700000000000
+            }
+          ]
+        }
+        """.utf8
+    )
+    #expect(throws: DecodingError.self) {
+        try decoder.decode(
+            DatasetMetadataDocumentV1.self,
+            from: wrongTagsType
+        )
+    }
+}
+
+@Test
 func tagCRUDTrimsNamesPreservesIDsAndSupportsOrdering() throws {
     let alphaID = UUID(
         uuidString: "66666666-6666-6666-6666-666666666666"

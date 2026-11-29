@@ -272,3 +272,42 @@ func histogramIdentityIgnoresImageOnlyChanges() {
         )
     )
 }
+
+@Test
+func genericRequestGateUnifiesImageAndHistogramConfigurations() {
+    let revision = UUID()
+    let fileID = UUID()
+    var imageGate: RequestGate<UUID, ImageRenderConfiguration> =
+        RenderRequestGate(datasetRevision: revision)
+    var histogramGate: RequestGate<UUID, HistogramRenderConfiguration> =
+        HistogramRequestGate(datasetRevision: revision)
+
+    let imageRequest = imageGate.begin(
+        fileID: fileID,
+        configuration: automaticConfiguration
+    )
+    let histogramRequest = histogramGate.begin(
+        fileID: fileID,
+        configuration: automaticConfiguration
+    )
+
+    #expect(imageRequest.processedKey == histogramRequest.processedKey)
+    #expect(
+        imageRequest.configuration.processed
+            == histogramRequest.configuration.processed
+    )
+    #expect(
+        imageGate.accepts(
+            imageRequest,
+            currentFileID: fileID,
+            currentConfiguration: automaticConfiguration
+        )
+    )
+    #expect(
+        histogramGate.accepts(
+            histogramRequest,
+            currentFileID: fileID,
+            currentConfiguration: automaticConfiguration
+        )
+    )
+}

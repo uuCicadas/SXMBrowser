@@ -22,6 +22,13 @@ public struct ScaleBar:
         self.label = label
     }
 
+    /// Resolves a physical horizontal scale bar for the current viewer transform.
+    ///
+    /// `ViewerTransform` uses an isotropic display scale (`viewerTransform.scale`
+    /// points per image pixel in both axes), and the horizontal scale bar maps
+    /// screen length against the X-axis physical scan span (`scanRangeX`).
+    /// `viewerTransform.imageSize.width` must match `Double(sourcePixelWidth)`
+    /// so `viewerTransform.scale` corresponds directly to source pixels.
     public static func resolve(
         scanRangeX: Double,
         sourcePixelWidth: Int,
@@ -40,8 +47,14 @@ public struct ScaleBar:
             return nil
         }
 
+        let expectedImageWidth = Double(sourcePixelWidth)
+        guard abs(viewerTransform.imageSize.width - expectedImageWidth)
+            <= comparisonTolerance(for: expectedImageWidth) else {
+            return nil
+        }
+
         let scaledImageWidth =
-            Double(sourcePixelWidth) * viewerTransform.scale
+            expectedImageWidth * viewerTransform.scale
         guard scaledImageWidth.isFinite,
               scaledImageWidth > 0 else {
             return nil

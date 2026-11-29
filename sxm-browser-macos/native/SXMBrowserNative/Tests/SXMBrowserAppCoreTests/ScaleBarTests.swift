@@ -275,6 +275,14 @@ func invalidOrNonFiniteInputsReturnNil() {
             availableWidth: 400
         ) == nil
     )
+    #expect(
+        ScaleBar.resolve(
+            scanRangeX: 1e-6,
+            sourcePixelWidth: 500,
+            viewerTransform: validTransform,
+            availableWidth: 400
+        ) == nil
+    )
 }
 
 @Test
