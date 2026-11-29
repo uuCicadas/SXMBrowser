@@ -23,22 +23,34 @@ public struct MatrixCacheKey: Hashable, Sendable {
     }
 }
 
+public enum MatrixCachePolicy: Equatable, Hashable, Sendable {
+    case primary
+    case ephemeral
+}
+
 public actor MatrixLoadCache {
     public typealias Loader = @Sendable () async throws -> Matrix
+
+    private static let defaultEphemeralByteLimit = 32 * 1_024 * 1_024
 
     private struct InFlight {
         let token: UUID
         let generation: UInt64
         let task: Task<Matrix, any Error>
         var waiterCount: Int
+        var cachePolicy: MatrixCachePolicy
     }
 
     private let cache: ByteLRUCache<MatrixCacheKey, Matrix>
+    private let ephemeralCache: ByteLRUCache<MatrixCacheKey, Matrix>
     private var inFlight: [MatrixCacheKey: InFlight] = [:]
     private var generation: UInt64 = 0
 
     public init(byteLimit: Int = MatrixCacheBudget.defaultByteLimit) {
         cache = ByteLRUCache(byteLimit: byteLimit)
+        ephemeralCache = ByteLRUCache(
+            byteLimit: min(byteLimit, Self.defaultEphemeralByteLimit)
+        )
     }
 
     public var cachedCount: Int {
@@ -47,6 +59,14 @@ public actor MatrixLoadCache {
 
     public var cachedByteCount: Int {
         cache.totalCost
+    }
+
+    var ephemeralCachedCount: Int {
+        ephemeralCache.count
+    }
+
+    var ephemeralCachedByteCount: Int {
+        ephemeralCache.totalCost
     }
 
     public var inFlightCount: Int {
@@ -61,36 +81,57 @@ public actor MatrixLoadCache {
         inFlight[key]?.waiterCount ?? 0
     }
 
+    func activeCachePolicy(for key: MatrixCacheKey) -> MatrixCachePolicy? {
+        inFlight[key]?.cachePolicy
+    }
+
     public func matrix(
         for key: MatrixCacheKey,
         priority: TaskPriority? = nil,
+        cachePolicy: MatrixCachePolicy = .primary,
         loader: @escaping Loader
     ) async throws -> Matrix {
         try Task.checkCancellation()
         if let cached = cache.value(forKey: key) {
             return cached
         }
+        if let ephemeral = ephemeralCache.value(forKey: key) {
+            if cachePolicy == .primary {
+                ephemeralCache.removeValue(forKey: key)
+                cache.insert(
+                    ephemeral,
+                    forKey: key,
+                    cost: matrixByteCost(ephemeral)
+                )
+            }
+            return ephemeral
+        }
 
+        let waiterPriority = priority ?? Task.currentPriority
         let entry: InFlight
         if var existing = inFlight[key] {
             existing.waiterCount += 1
+            if cachePolicy == .primary {
+                existing.cachePolicy = .primary
+            }
             inFlight[key] = existing
             entry = existing
         } else {
             let token = UUID()
             let entryGeneration = generation
-            let task = Task.detached(priority: priority) {
+            let task = Task.detached(priority: waiterPriority) {
                 try await loader()
             }
             entry = InFlight(
                 token: token,
                 generation: entryGeneration,
                 task: task,
-                waiterCount: 1
+                waiterCount: 1,
+                cachePolicy: cachePolicy
             )
             inFlight[key] = entry
 
-            Task.detached { [weak self] in
+            Task.detached(priority: waiterPriority) { [weak self] in
                 let result = await task.result
                 await self?.complete(
                     result,
@@ -101,7 +142,10 @@ public actor MatrixLoadCache {
             }
         }
 
-        let outcome = await MatrixTaskWaiter.outcome(of: entry.task)
+        let outcome = await MatrixTaskWaiter.outcome(
+            of: entry.task,
+            priority: waiterPriority
+        )
         switch outcome {
         case .waiterCancelled:
             cancelWaiter(
@@ -123,12 +167,8 @@ public actor MatrixLoadCache {
     }
 
     public func removeEntries(forStandardizedPath path: String) {
-        let matchingCacheKeys = cache.keysFromLeastToMostRecent.filter {
-            $0.standardizedPath == path
-        }
-        for key in matchingCacheKeys {
-            cache.removeValue(forKey: key)
-        }
+        removeEntries(forStandardizedPath: path, from: cache)
+        removeEntries(forStandardizedPath: path, from: ephemeralCache)
 
         let matchingLoads = inFlight.filter {
             $0.key.standardizedPath == path
@@ -142,6 +182,7 @@ public actor MatrixLoadCache {
     public func clear(cancelInFlight: Bool = true) {
         generation &+= 1
         cache.removeAll()
+        ephemeralCache.removeAll()
         let activeLoads = Array(inFlight.values)
         inFlight.removeAll()
         if cancelInFlight {
@@ -158,18 +199,34 @@ public actor MatrixLoadCache {
         generation entryGeneration: UInt64
     ) {
         guard entryGeneration == generation,
-              inFlight[key]?.token == token else {
+              let entry = inFlight[key],
+              entry.token == token else {
             return
         }
         inFlight.removeValue(forKey: key)
         guard case .success(let matrix) = result else {
             return
         }
-        cache.insert(
-            matrix,
-            forKey: key,
-            cost: matrixByteCost(matrix)
-        )
+        let cost = matrixByteCost(matrix)
+        switch entry.cachePolicy {
+        case .primary:
+            ephemeralCache.removeValue(forKey: key)
+            cache.insert(matrix, forKey: key, cost: cost)
+        case .ephemeral:
+            ephemeralCache.insert(matrix, forKey: key, cost: cost)
+        }
+    }
+
+    private func removeEntries(
+        forStandardizedPath path: String,
+        from targetCache: ByteLRUCache<MatrixCacheKey, Matrix>
+    ) {
+        let matchingKeys = targetCache.keysFromLeastToMostRecent.filter {
+            $0.standardizedPath == path
+        }
+        for key in matchingKeys {
+            targetCache.removeValue(forKey: key)
+        }
     }
 
     private func cancelWaiter(
@@ -210,20 +267,29 @@ private final class MatrixTaskWaiter: @unchecked Sendable {
     private var completedOutcome: MatrixTaskOutcome?
 
     static func outcome(
-        of task: Task<Matrix, any Error>
+        of task: Task<Matrix, any Error>,
+        priority: TaskPriority
     ) async -> MatrixTaskOutcome {
+        if Task.isCancelled {
+            return .waiterCancelled
+        }
         let waiter = MatrixTaskWaiter()
+        // Run forwarder at the joining waiter's priority so Swift Concurrency
+        // escalates the shared detached load task without coupling cancellation.
+        let forwarder = Task(priority: priority) {
+            waiter.resolve(.result(await task.result))
+        }
         return await withTaskCancellationHandler {
             if Task.isCancelled {
+                forwarder.cancel()
+                waiter.resolve(.waiterCancelled)
                 return .waiterCancelled
             }
             return await withCheckedContinuation { continuation in
                 waiter.install(continuation)
-                Task.detached {
-                    waiter.resolve(.result(await task.result))
-                }
             }
         } onCancel: {
+            forwarder.cancel()
             waiter.resolve(.waiterCancelled)
         }
     }

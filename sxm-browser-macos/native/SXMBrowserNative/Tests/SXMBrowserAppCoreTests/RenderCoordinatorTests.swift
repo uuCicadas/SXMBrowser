@@ -586,13 +586,14 @@ private func renderConfiguration(
 private func coordinator(
     reader: any SXMMatrixReading,
     backend: any RenderBackend,
-    probe: CoordinatorProbe
+    probe: CoordinatorProbe,
+    byteLimit: Int = 1_024
 ) -> RenderCoordinator {
     let coordinator = RenderCoordinator(
         matrixReader: reader,
         backend: backend,
         makeMatrixCache: {
-            MatrixLoadCache(byteLimit: 1_024)
+            MatrixLoadCache(byteLimit: byteLimit)
         },
         testHooks: probe.hooks
     )
@@ -1285,5 +1286,144 @@ func renderAndExternalMatrixAccessShareTheMatrixCache()
         key: key
     )
     #expect(reloaded.values == [8])
+    #expect(await reader.invocationCount == 2)
+}
+
+@Test
+@MainActor
+func ephemeralMatrixLoadsThroughCoordinatorDoNotEvictPrimaryViewerMatrix()
+    async throws
+{
+    let reader = TestMatrixReader()
+    let backend = TestRenderBackend()
+    let probe = CoordinatorProbe()
+    let coordinator = coordinator(
+        reader: reader,
+        backend: backend,
+        probe: probe,
+        byteLimit: 4
+    )
+    let primaryFile = metadata(marker: 42, filename: "primary.sxm")
+    let key = MatrixKey(channel: "Z", direction: .fwd)
+
+    coordinator.render(
+        file: primaryFile,
+        configuration: renderConfiguration()
+    )
+    await probe.waitForImages(1)
+    #expect(await reader.invocationCount == 1)
+
+    for index in 0..<50 {
+        let thumbFile = metadata(
+            marker: index + 100,
+            filename: "thumb-\(index).sxm"
+        )
+        let matrix = try await coordinator.matrix(
+            for: thumbFile,
+            key: key,
+            priority: .utility,
+            cachePolicy: .ephemeral
+        )
+        #expect(matrix.values == [Float(index + 100)])
+    }
+    #expect(await reader.invocationCount == 51)
+
+    let cachedPrimary = try await coordinator.matrix(
+        for: primaryFile,
+        key: key
+    )
+    #expect(cachedPrimary.values == [42])
+    #expect(await reader.invocationCount == 51)
+}
+
+@Test
+@MainActor
+func coordinatorPrimaryMatrixJoinPromotesInFlightEphemeralLoad()
+    async throws
+{
+    let readGate = SuspensionGate<MatrixReadCall, Matrix>()
+    let reader = TestMatrixReader(gate: readGate)
+    let backend = TestRenderBackend()
+    let probe = CoordinatorProbe()
+    let coordinator = coordinator(
+        reader: reader,
+        backend: backend,
+        probe: probe,
+        byteLimit: 4
+    )
+    var readStarts = readGate.starts.makeAsyncIterator()
+    let promotedFile = metadata(marker: 77, filename: "promoted.sxm")
+    let key = MatrixKey(channel: "Z", direction: .fwd)
+
+    let ephemeralTask = Task(priority: .utility) {
+        try await coordinator.matrix(
+            for: promotedFile,
+            key: key,
+            priority: .utility,
+            cachePolicy: .ephemeral
+        )
+    }
+    let readCall = try #require(await readStarts.next())
+    let cacheKey = MatrixCacheKey(
+        datasetRevision: coordinator.datasetRevision,
+        fileID: promotedFile.id,
+        path: promotedFile.path,
+        modifiedTime: promotedFile.modifiedTime,
+        matrixKey: key
+    )
+    #expect(await coordinator.matrixCache.activeCachePolicy(for: cacheKey) == .ephemeral)
+
+    let primaryTask = Task(priority: .userInitiated) {
+        try await coordinator.matrix(
+            for: promotedFile,
+            key: key,
+            priority: .userInitiated,
+            cachePolicy: .primary
+        )
+    }
+    var joined = false
+    for _ in 0..<2_000 {
+        if await coordinator.matrixCache.activeWaiterCount(for: cacheKey) == 2,
+           await coordinator.matrixCache.activeCachePolicy(for: cacheKey) == .primary {
+            joined = true
+            break
+        }
+        await Task.yield()
+    }
+    #expect(joined)
+
+    await readGate.succeed(
+        id: readCall.id,
+        with: Matrix(width: 1, height: 1, values: [77])
+    )
+    let ephemeralMatrix = try await ephemeralTask.value
+    let primaryMatrix = try await primaryTask.value
+    #expect(ephemeralMatrix.values == [77])
+    #expect(primaryMatrix.values == [77])
+    #expect(await reader.invocationCount == 1)
+
+    // Subsequent ephemeral traffic must not evict the promoted primary entry.
+    let otherFile = metadata(marker: 88, filename: "other-thumb.sxm")
+    let otherTask = Task(priority: .utility) {
+        try await coordinator.matrix(
+            for: otherFile,
+            key: key,
+            priority: .utility,
+            cachePolicy: .ephemeral
+        )
+    }
+    let otherCall = try #require(await readStarts.next())
+    await readGate.succeed(
+        id: otherCall.id,
+        with: Matrix(width: 1, height: 1, values: [88])
+    )
+    _ = try await otherTask.value
+    #expect(await reader.invocationCount == 2)
+
+    let cachedPromoted = try await coordinator.matrix(
+        for: promotedFile,
+        key: key
+    )
+    #expect(cachedPromoted.values == [77])
     #expect(await reader.invocationCount == 2)
 }
