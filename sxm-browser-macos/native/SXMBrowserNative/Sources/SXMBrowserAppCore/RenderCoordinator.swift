@@ -425,6 +425,30 @@ public final class RenderCoordinator {
         }
     }
 
+    /// Reads the processed sample at `(x, y)` directly from the cached processed matrix without allocating.
+    @MainActor
+    public func processedSample(
+        atPixelX x: Int,
+        y: Int,
+        for processedKey: ProcessedRenderKey<SXMMetadata.ID>
+    ) -> Float? {
+        guard let cache = readyCache(for: processedKey) else {
+            return nil
+        }
+        let matrix = cache.payload.processed
+        guard matrix.width > 0,
+              matrix.height > 0,
+              (0..<matrix.width).contains(x),
+              (0..<matrix.height).contains(y) else {
+            return nil
+        }
+        let index = y * matrix.width + x
+        guard matrix.values.indices.contains(index) else {
+            return nil
+        }
+        return matrix.values[index]
+    }
+
     private func startProcessing(
         for key: ProcessedRenderKey<SXMMetadata.ID>,
         file: SXMMetadata
