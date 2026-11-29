@@ -361,25 +361,21 @@ struct SingleSpectroscopyDrawer: View {
                     )
             }
         } else {
-            let xColumn = model.spectrumXAxis(
-                for: activeGroup.group
-            )
-            let yColumn = model.spectrumYAxis(
-                for: activeGroup.group
-            )
+            let context = model.resolvedPlotContext(for: activeGroup)
             SpectroscopyPlotView(
-                group: activeGroup.group,
-                spectra: activeGroup.visibleSpectra,
-                xColumn: xColumn,
-                yColumn: yColumn,
+                group: context.group,
+                spectra: context.visibleSpectra,
+                xColumn: context.xColumn,
+                yColumn: context.yColumn,
                 focusedSpectrumID:
                     model.singleSpectroscopyState
                         .focusedSpectrumID,
-                liveResizing: isResizing
+                liveResizing: isResizing,
+                curveErrors: context.curveErrors
             )
             .id(
                 "\(activeGroup.renderID)|"
-                    + "\(xColumn)|\(yColumn)"
+                    + "\(context.xColumn)|\(context.yColumn)"
             )
             .clipShape(RoundedRectangle(cornerRadius: 7))
             .overlay {
@@ -388,6 +384,16 @@ struct SingleSpectroscopyDrawer: View {
                         AppTheme.tileBorder(for: colorScheme),
                         lineWidth: 1
                     )
+            }
+            .help(
+                context.errorMessages.isEmpty
+                    ? "\(context.group.title) for \(context.group.sxmFilename)"
+                    : "\(context.group.title) for \(context.group.sxmFilename)\n"
+                        + context.errorMessages.joined(separator: "\n")
+            )
+            .task(id: context.loadTaskID) {
+                guard context.loadTaskID != nil else { return }
+                await model.ensureCurvesLoaded(for: activeGroup.group)
             }
         }
     }

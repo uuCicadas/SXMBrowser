@@ -29,6 +29,7 @@ public final class AppModel {
     public let viewer: ImageViewerController
     public let spectroscopy: SpectroscopyController
     public let thumbnails: ThumbnailPipeline
+    public let curvePipeline: SpectroscopyCurvePipeline
 
     public var selection = SelectionState<SXMMetadata.ID>()
     public var sidebarWidth: CGFloat = BrowserDefaults.loadCGFloat(
@@ -90,6 +91,7 @@ public final class AppModel {
     @ObservationIgnored internal let metadataStore: DatasetMetadataStore
     @ObservationIgnored internal let legacyTagMigrator: LegacyTagMigrator
     @ObservationIgnored internal let folderBookmarker: any FolderBookmarking
+    @ObservationIgnored internal let persistsLastFolder: Bool
 
     @ObservationIgnored internal var startupTask: Task<Void, Never>?
     @ObservationIgnored internal var startupRequestID: UUID?
@@ -123,20 +125,25 @@ public final class AppModel {
         legacyTagMigrator: LegacyTagMigrator? = nil,
         folderBookmarker: any FolderBookmarking = MacOSFolderBookmarker(),
         renderCoordinator: RenderCoordinator = RenderCoordinator(),
-        thumbnailPipeline: ThumbnailPipeline? = nil
+        thumbnailPipeline: ThumbnailPipeline? = nil,
+        curvePipeline: SpectroscopyCurvePipeline? = nil,
+        persistsLastFolder: Bool = true
     ) {
         let dataset = DatasetSessionController()
         let viewer = ImageViewerController(renderCoordinator: renderCoordinator)
         let spectroscopy = SpectroscopyController()
         let thumbnails = thumbnailPipeline ?? ThumbnailPipeline(renderCoordinator: renderCoordinator)
+        let curvePipeline = curvePipeline ?? SpectroscopyCurvePipeline()
 
         self.dataset = dataset
         self.viewer = viewer
         self.spectroscopy = spectroscopy
         self.thumbnails = thumbnails
+        self.curvePipeline = curvePipeline
         self.metadataStore = metadataStore
         self.legacyTagMigrator = legacyTagMigrator ?? LegacyTagMigrator(metadataStore: metadataStore)
         self.folderBookmarker = folderBookmarker
+        self.persistsLastFolder = persistsLastFolder
 
         dataset.associatedSpectraProvider = { [weak spectroscopy, weak dataset] file in
             guard let spectroscopy, let dataset else { return [] }

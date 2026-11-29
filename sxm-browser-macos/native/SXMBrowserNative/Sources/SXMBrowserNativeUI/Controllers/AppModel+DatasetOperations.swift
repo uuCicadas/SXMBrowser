@@ -278,18 +278,20 @@ extension AppModel {
         reconcileSingleSpectroscopyState()
         datasetInventoryRevisionID = nil
         thumbnails.invalidateAll()
+        curvePipeline.invalidateAll()
 
         scanTask = Task {
             do {
                 let parser = self.parser
                 let spectroscopyParser = self.spectroscopyParser
-                let scanned = try await runDetachedCancellable(priority: .userInitiated) {
-                    let sxmReport = try parser.scanFolder(openedURL)
-                    let spectroscopyReport = try spectroscopyParser.scanFolder(
-                        openedURL
-                    )
-                    return (sxmReport, spectroscopyReport)
+                let sxmReport = try await runDetachedCancellable(priority: .userInitiated) {
+                    try parser.scanFolder(openedURL)
                 }
+                try Task.checkCancellation()
+                let spectroscopyReport = try await spectroscopyParser.scanFolderHeaders(
+                    openedURL,
+                    maxConcurrency: 6
+                )
                 guard !Task.isCancelled,
                       datasetSessionGate.acceptsOpeningResult(
                         sessionID: sessionID
@@ -297,10 +299,12 @@ extension AppModel {
                     return
                 }
 
-                UserDefaults.standard.set(
-                    openedURL.path,
-                    forKey: BrowserDefaults.lastFolder
-                )
+                if persistsLastFolder {
+                    UserDefaults.standard.set(
+                        openedURL.path,
+                        forKey: BrowserDefaults.lastFolder
+                    )
+                }
 
                 let metadataPreparation: DatasetMetadataPreparation
                 do {
@@ -340,8 +344,8 @@ extension AppModel {
                     do {
                         let pathIndex = try DatasetPathIndex(
                             folderURL: openedURL,
-                            sxmFiles: scanned.0.items,
-                            spectroscopyFiles: scanned.1.items
+                            sxmFiles: sxmReport.items,
+                            spectroscopyFiles: spectroscopyReport.items
                         )
                         let session = try ActiveDatasetSession(
                             sessionID: sessionID,
@@ -374,18 +378,48 @@ extension AppModel {
                     sidebarMode = .all
                 }
 
-                guard datasetSessionGate.acceptsOpeningResult(
-                    sessionID: sessionID
-                ) else {
+                guard !Task.isCancelled,
+                      datasetSessionGate.acceptsOpeningResult(
+                        sessionID: sessionID
+                      ) else {
                     return
                 }
-                files = scanned.0.items
-                spectra = scanned.1.items
+
+                let manualProjection: ManualSpectrumAssociationProjection?
+                if let session = activeDatasetSession {
+                    manualProjection = ManualSpectrumAssociationProjection(
+                        associations: session.verifiedRecord.manualAssociations,
+                        pathIndex: session.pathIndex,
+                        availableSXMIDs: Set(sxmReport.items.map(\.id))
+                    )
+                } else {
+                    manualProjection = nil
+                }
+
+                let associations = try await runDetachedCancellable(
+                    priority: .userInitiated
+                ) {
+                    try SpectroscopyController.computeAssociations(
+                        spectra: spectroscopyReport.items,
+                        sxmFiles: sxmReport.items,
+                        manualAssociationProjection: manualProjection,
+                        checkCancellation: true
+                    )
+                }
+
+                guard !Task.isCancelled,
+                      datasetSessionGate.acceptsOpeningResult(
+                        sessionID: sessionID
+                      ) else {
+                    return
+                }
+                files = sxmReport.items
+                spectra = spectroscopyReport.items
                 datasetInventoryRevisionID = UUID()
-                scanIssues = scanned.0.issues + scanned.1.issues
-                restoreManualSpectrumAssociations()
+                scanIssues = sxmReport.issues + spectroscopyReport.issues
+                manualAssociationProjection = manualProjection
                 restoreHiddenSpectrumVisibility()
-                rebuildSpectrumGroups()
+                applySpectrumAssociations(associations)
                 var opensDroppedFileInSingleMode = false
                 if let selectedPath,
                    let droppedFile = files.first(where: { $0.path.standardizedFileURL == selectedPath.standardizedFileURL }) {
@@ -403,10 +437,10 @@ extension AppModel {
                     ? ""
                     : " Axis preference issues: "
                         + "\(presentedSpectrumAxisRestoreIssues.count)."
-                status = "Loaded \(scanned.0.items.count) SXM files and \(scanned.1.items.count) spectra in \(groupCount) groups. Scan issues: \(scanIssues.count).\(axisIssueText)"
+                status = "Loaded \(sxmReport.items.count) SXM files and \(spectroscopyReport.items.count) spectra in \(groupCount) groups. Scan issues: \(scanIssues.count).\(axisIssueText)"
                 let loadedSummary =
-                    "\(scanned.0.items.count) SXM files, "
-                    + "\(scanned.1.items.count) spectra, "
+                    "\(sxmReport.items.count) SXM files, "
+                    + "\(spectroscopyReport.items.count) spectra, "
                     + "\(groupCount) spectrum groups."
                 if !scanIssues.isEmpty
                     || !presentedSpectrumAxisRestoreIssues.isEmpty {
@@ -448,7 +482,7 @@ extension AppModel {
                         severity: .warning,
                         actions: actions
                     )
-                } else if !scanned.0.items.isEmpty {
+                } else if !sxmReport.items.isEmpty {
                     presentToast(
                         title: "Folder loaded",
                         message: loadedSummary
@@ -459,6 +493,8 @@ extension AppModel {
                 } else if mode == .single {
                     refreshSelectedImage(resetScale: true)
                 }
+            } catch is CancellationError {
+                return
             } catch {
                 guard !Task.isCancelled,
                       datasetSessionGate.acceptsOpeningResult(

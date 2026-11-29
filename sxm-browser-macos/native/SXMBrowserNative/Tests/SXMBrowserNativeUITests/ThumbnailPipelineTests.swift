@@ -1,7 +1,7 @@
 import AppKit
 import Foundation
 import Observation
-import SXMBrowserAppCore
+@testable import SXMBrowserAppCore
 import SXMBrowserCore
 import Testing
 @testable import SXMBrowserNativeUI
@@ -580,4 +580,71 @@ func performDeleteFilesInvalidatesOnlyDeletedPathThumbnails() async {
         invert: false
     )
     #expect(pipeline.cachedImage(forKey: deletedKey) == nil)
+}
+
+private actor CountingMatrixReader: SXMMatrixReading {
+    private(set) var loadCountsByFileID: [SXMMetadata.ID: Int] = [:]
+
+    func loadMatrix(_ metadata: SXMMetadata, key: MatrixKey) async throws -> Matrix {
+        loadCountsByFileID[metadata.id, default: 0] += 1
+        return Matrix(width: 2, height: 2, values: [1, 2, 3, 4])
+    }
+
+    func loadCount(for fileID: SXMMetadata.ID) -> Int {
+        loadCountsByFileID[fileID, default: 0]
+    }
+}
+
+@MainActor
+@Test
+func thumbnailPipelineUsesEphemeralCachePolicyWithoutEvictingPrimaryMatrices() async throws {
+    let reader = CountingMatrixReader()
+    // 16 bytes fits exactly one 2x2 Float matrix in the primary LRU cache.
+    let coordinator = RenderCoordinator(
+        matrixReader: reader,
+        makeMatrixCache: { MatrixLoadCache(byteLimit: 16) }
+    )
+    let pipeline = ThumbnailPipeline(renderCoordinator: coordinator)
+
+    let primaryFile = makeTestSXM(filename: "primary_viewer.sxm", modifiedOffset: 1)
+    let matrixKey = MatrixKey(channel: "Z", direction: .fwd)
+    let primaryMatrix = try await coordinator.matrix(
+        for: primaryFile,
+        key: matrixKey,
+        priority: .userInitiated,
+        cachePolicy: .primary
+    )
+    #expect(primaryMatrix.values == [1, 2, 3, 4])
+    #expect(await coordinator.matrixCache.cachedCount == 1)
+    #expect(await reader.loadCount(for: primaryFile.id) == 1)
+
+    for index in 0..<6 {
+        let thumbFile = makeTestSXM(
+            filename: "thumb_\(index).sxm",
+            modifiedOffset: TimeInterval(10 + index)
+        )
+        let image = await pipeline.thumbnail(
+            for: thumbFile,
+            channel: "Z",
+            direction: .fwd,
+            processing: .planeLinear,
+            palette: .duskViolet,
+            invert: false
+        )
+        #expect(image != nil)
+    }
+
+    // Thumbnail loads must use `.ephemeral` and never evict the primary viewer matrix.
+    #expect(await coordinator.matrixCache.cachedCount == 1)
+    #expect(await coordinator.matrixCache.cachedKeysFromLeastToMostRecent.map(\.fileID) == [primaryFile.id])
+    #expect(await coordinator.matrixCache.ephemeralCachedCount >= 1)
+
+    let cachedPrimary = try await coordinator.matrix(
+        for: primaryFile,
+        key: matrixKey,
+        priority: .userInitiated,
+        cachePolicy: .primary
+    )
+    #expect(cachedPrimary.values == [1, 2, 3, 4])
+    #expect(await reader.loadCount(for: primaryFile.id) == 1)
 }

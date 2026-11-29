@@ -212,6 +212,83 @@ extension AppModel {
         ).groups
     }
 
+    public func ensureCurvesLoaded(for group: SpectroscopyGroup) async {
+        let visibleSpectra = group.spectra.filter { isSpectrumVisible($0) }
+        let targets = visibleSpectra.isEmpty ? group.spectra : visibleSpectra
+        await curvePipeline.loadCurves(for: targets)
+    }
+
+    public func resolvedSpectroscopyGroup(
+        _ group: SpectroscopyGroup
+    ) -> SpectroscopyGroup {
+        curvePipeline.resolveGroup(group)
+    }
+
+    internal struct ResolvedSpectroscopyPlotContext {
+        let group: SpectroscopyGroup
+        let visibleSpectra: [SpectroscopyFile]
+        let xColumn: String
+        let yColumn: String
+        let curveErrors: [SpectroscopyFile.ID: String]
+        let loadTaskID: String?
+        let errorMessages: [String]
+    }
+
+    internal func resolvedPlotContext(
+        for presentation: PresentedSpectroscopyGroup
+    ) -> ResolvedSpectroscopyPlotContext {
+        let resolvedGroup = resolvedSpectroscopyGroup(presentation.group)
+        let visibleSpectra = resolvedVisibleSpectra(
+            in: resolvedGroup,
+            presentation: presentation
+        )
+        let curveErrors = curveErrorMessages(for: visibleSpectra)
+        let needsCurveLoad = visibleSpectra.contains {
+            !$0.curve.isDataLoaded && curveErrors[$0.id] == nil
+        }
+        let loadTaskID: String? = needsCurveLoad
+            ? "\(presentation.renderID)|\(curvePipeline.invalidationGeneration)"
+            : nil
+        let errorMessages = visibleSpectra.compactMap { spectrum -> String? in
+            guard !spectrum.curve.isDataLoaded else { return nil }
+            return curveErrors[spectrum.id]
+        }
+        return ResolvedSpectroscopyPlotContext(
+            group: resolvedGroup,
+            visibleSpectra: visibleSpectra,
+            xColumn: spectrumXAxis(for: resolvedGroup),
+            yColumn: spectrumYAxis(for: resolvedGroup),
+            curveErrors: curveErrors,
+            loadTaskID: loadTaskID,
+            errorMessages: errorMessages
+        )
+    }
+
+    internal func resolvedVisibleSpectra(
+        in resolvedGroup: SpectroscopyGroup,
+        presentation: PresentedSpectroscopyGroup
+    ) -> [SpectroscopyFile] {
+        let visibleIDs = Set(presentation.visibleSpectra.map(\.id))
+        return resolvedGroup.spectra.filter { visibleIDs.contains($0.id) }
+    }
+
+    internal func curveErrorMessage(for spectrum: SpectroscopyFile) -> String? {
+        guard !spectrum.curve.isDataLoaded else { return nil }
+        return curvePipeline.errorMessage(for: spectrum)
+    }
+
+    internal func curveErrorMessages(
+        for spectra: [SpectroscopyFile]
+    ) -> [SpectroscopyFile.ID: String] {
+        var errors: [SpectroscopyFile.ID: String] = [:]
+        for spectrum in spectra where !spectrum.curve.isDataLoaded {
+            if let message = curvePipeline.errorMessage(for: spectrum) {
+                errors[spectrum.id] = message
+            }
+        }
+        return errors
+    }
+
     public func spectrumXAxis(for group: SpectroscopyGroup) -> String {
         spectrumAxisState.selection(forGroupID: group.id)?.xColumn
             ?? group.canonicalColumn(matching: group.xLabel)
@@ -991,6 +1068,7 @@ extension AppModel {
             forStandardizedPath: path
         )
         viewer.removeFrequencyShiftBoundsEntries(forStandardizedPath: path)
+        curvePipeline.invalidate(standardizedPaths: [path])
         if selectedFile?.path.standardizedFileURL.path == path {
             renderCoordinator.discardProcessedData()
         }

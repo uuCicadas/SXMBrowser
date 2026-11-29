@@ -136,17 +136,20 @@ struct SpectroscopyPlotCard: View {
     }
 
     var body: some View {
+        let context = model.resolvedPlotContext(for: presentation)
+
         VStack(alignment: .leading, spacing: 7) {
             SpectroscopyPlotView(
-                group: group,
-                spectra: presentation.visibleSpectra,
-                xColumn: model.spectrumXAxis(for: group),
-                yColumn: model.spectrumYAxis(for: group)
+                group: context.group,
+                spectra: context.visibleSpectra,
+                xColumn: context.xColumn,
+                yColumn: context.yColumn,
+                curveErrors: context.curveErrors
             )
                 .id(
                     "\(presentation.renderID)|"
-                        + "\(model.spectrumXAxis(for: group))|"
-                        + "\(model.spectrumYAxis(for: group))"
+                        + "\(context.xColumn)|"
+                        + "\(context.yColumn)"
                 )
                 .aspectRatio(1, contentMode: .fit)
                 .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
@@ -155,12 +158,12 @@ struct SpectroscopyPlotCard: View {
                         .stroke(AppTheme.hairlineBorder(for: colorScheme), lineWidth: 1)
                 )
 
-            Text(group.title)
+            Text(context.group.title)
                 .font(.caption.weight(.medium))
                 .lineLimit(1)
 
             HStack {
-                Text(group.kind.label)
+                Text(context.group.kind.label)
                     .lineLimit(1)
                 Spacer()
                 Text(presentation.visibleCurveCountText)
@@ -179,7 +182,16 @@ struct SpectroscopyPlotCard: View {
                 .stroke(AppTheme.tileBorder(for: colorScheme), lineWidth: 1)
         )
         .shadow(color: Color.black.opacity(0.045), radius: 5, x: 0, y: 2)
-        .help("\(group.title) for \(group.sxmFilename)")
+        .help(
+            context.errorMessages.isEmpty
+                ? "\(context.group.title) for \(context.group.sxmFilename)"
+                : "\(context.group.title) for \(context.group.sxmFilename)\n"
+                    + context.errorMessages.joined(separator: "\n")
+        )
+        .task(id: context.loadTaskID) {
+            guard context.loadTaskID != nil else { return }
+            await model.ensureCurvesLoaded(for: group)
+        }
     }
 }
 
@@ -188,12 +200,19 @@ struct SpectroscopyPlotView: View {
     @Environment(\.colorSchemeContrast)
     private var colorSchemeContrast
 
+    internal enum PlotLoadStatus: Equatable {
+        case ready
+        case loading(pendingCount: Int, hasLoadedCurves: Bool)
+        case failed(messages: [String], hasLoadedCurves: Bool)
+    }
+
     let group: SpectroscopyGroup
     let spectra: [SpectroscopyFile]
     let xColumn: String
     let yColumn: String
     var focusedSpectrumID: SpectroscopyFile.ID? = nil
     var liveResizing = false
+    var curveErrors: [SpectroscopyFile.ID: String] = [:]
 
     private let inset = EdgeInsets(
         top: 20,
@@ -202,9 +221,42 @@ struct SpectroscopyPlotView: View {
         trailing: 14
     )
 
+    internal static func resolveLoadStatus(
+        spectra: [SpectroscopyFile],
+        curveErrors: [SpectroscopyFile.ID: String]
+    ) -> PlotLoadStatus {
+        var loadedCount = 0
+        var pendingCount = 0
+        var errors: [String] = []
+        for spectrum in spectra {
+            if spectrum.curve.isDataLoaded {
+                loadedCount += 1
+            } else if let error = curveErrors[spectrum.id] {
+                errors.append(error)
+            } else {
+                pendingCount += 1
+            }
+        }
+        let hasLoaded = loadedCount > 0
+        if pendingCount > 0 {
+            return .loading(pendingCount: pendingCount, hasLoadedCurves: hasLoaded)
+        }
+        if !errors.isEmpty {
+            return .failed(messages: errors, hasLoadedCurves: hasLoaded)
+        }
+        return .ready
+    }
+
+    private var loadStatus: PlotLoadStatus {
+        Self.resolveLoadStatus(spectra: spectra, curveErrors: curveErrors)
+    }
+
     var body: some View {
-        Canvas { context, size in
-            drawPlot(context: &context, size: size)
+        ZStack {
+            Canvas { context, size in
+                drawPlot(context: &context, size: size)
+            }
+            statusOverlay
         }
         .background(AppTheme.plotCanvasBackground(for: colorScheme))
         .accessibilityElement(children: .ignore)
@@ -212,6 +264,120 @@ struct SpectroscopyPlotView: View {
             "\(group.title) spectroscopy plot"
         )
         .accessibilityValue(plotAccessibilityValue)
+    }
+
+    @ViewBuilder
+    private var statusOverlay: some View {
+        switch loadStatus {
+        case .ready:
+            EmptyView()
+        case .loading(let pendingCount, let hasLoadedCurves):
+            if !hasLoadedCurves {
+                HStack(spacing: 6) {
+                    ProgressView()
+                        .controlSize(.small)
+                    Text(
+                        pendingCount == 1
+                            ? "Loading curve…"
+                            : "Loading \(pendingCount) curves…"
+                    )
+                    .font(.caption2.weight(.medium))
+                    .foregroundStyle(.secondary)
+                }
+                .padding(.horizontal, 10)
+                .padding(.vertical, 6)
+                .background(
+                    .regularMaterial,
+                    in: RoundedRectangle(cornerRadius: 6, style: .continuous)
+                )
+                .overlay(
+                    RoundedRectangle(cornerRadius: 6, style: .continuous)
+                        .stroke(AppTheme.hairlineBorder(for: colorScheme), lineWidth: 0.8)
+                )
+                .allowsHitTesting(false)
+            } else {
+                cornerStatusPill {
+                    HStack(spacing: 5) {
+                        ProgressView()
+                            .controlSize(.mini)
+                        Text("Loading \(pendingCount)…")
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                    }
+                }
+            }
+        case .failed(let errors, let hasLoadedCurves):
+            if !hasLoadedCurves {
+                VStack(spacing: 4) {
+                    Image(systemName: "exclamationmark.triangle")
+                        .font(.callout.weight(.semibold))
+                        .foregroundStyle(.orange)
+                    Text("Curve data unavailable")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(.primary)
+                    if let firstError = errors.first {
+                        Text(
+                            errors.count > 1
+                                ? "\(firstError) (+\(errors.count - 1) more)"
+                                : firstError
+                        )
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                        .multilineTextAlignment(.center)
+                        .lineLimit(3)
+                    }
+                }
+                .padding(.horizontal, 12)
+                .padding(.vertical, 8)
+                .background(
+                    .regularMaterial,
+                    in: RoundedRectangle(cornerRadius: 7, style: .continuous)
+                )
+                .overlay(
+                    RoundedRectangle(cornerRadius: 7, style: .continuous)
+                        .stroke(AppTheme.hairlineBorder(for: colorScheme), lineWidth: 0.8)
+                )
+                .padding(.horizontal, 16)
+                .allowsHitTesting(false)
+            } else {
+                cornerStatusPill {
+                    HStack(spacing: 4) {
+                        Image(systemName: "exclamationmark.triangle.fill")
+                            .font(.caption2)
+                            .foregroundStyle(.orange)
+                        Text(
+                            errors.count == 1
+                                ? "1 curve failed"
+                                : "\(errors.count) curves failed"
+                        )
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                    }
+                }
+            }
+        }
+    }
+
+    private func cornerStatusPill<Content: View>(
+        @ViewBuilder content: () -> Content
+    ) -> some View {
+        VStack {
+            HStack {
+                Spacer()
+                content()
+                    .padding(.horizontal, 7)
+                    .padding(.vertical, 4)
+                    .background(.regularMaterial, in: Capsule())
+                    .overlay(
+                        Capsule()
+                            .stroke(AppTheme.hairlineBorder(for: colorScheme), lineWidth: 0.8)
+                    )
+            }
+            Spacer()
+        }
+        .padding(.top, inset.top + 6)
+        .padding(.trailing, inset.trailing + 6)
+        .allowsHitTesting(false)
     }
 
     private func drawPlot(context: inout GraphicsContext, size: CGSize) {
@@ -572,10 +738,20 @@ struct SpectroscopyPlotView: View {
             "\($0.filename), "
                 + spectrumStyleDescription(for: $0)
         }.joined(separator: "; ")
+        var statusSuffix = ""
+        switch loadStatus {
+        case .ready:
+            break
+        case .loading(let pendingCount, _):
+            statusSuffix = ", loading \(pendingCount) curve\(pendingCount == 1 ? "" : "s")"
+        case .failed(let messages, _):
+            statusSuffix = ", load error: \(messages.joined(separator: "; "))"
+        }
         return "X axis \(xColumn), Y axis \(yColumn), "
             + curveText
             + ". Curves: \(curveDetails)"
             + focusedText
+            + statusSuffix
     }
 
     private func dataRanges() -> (xMin: Double, xMax: Double, yMin: Double, yMax: Double) {
