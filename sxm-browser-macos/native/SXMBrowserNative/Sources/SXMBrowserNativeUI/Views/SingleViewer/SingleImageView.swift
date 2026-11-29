@@ -85,31 +85,11 @@ private struct SingleImageCanvas: View {
                             file: file,
                             availableSize: proxy.size
                         )
-                    } else if let placeholder = model.viewer.transitionPlaceholderImage,
-                              let file = model.selectedFile {
-                        placeholderCanvas(
-                            image: placeholder,
-                            file: file,
-                            availableSize: proxy.size
-                        )
-                    } else if model.viewer.showsDelayedLoadingIndicator {
-                        renderingLoadingStateView
                     } else {
-                        Color.clear
+                        loadingOrPlaceholderCanvas(availableSize: proxy.size)
                     }
                 case .renderLoading:
-                    if let placeholder = model.viewer.transitionPlaceholderImage,
-                       let file = model.selectedFile {
-                        placeholderCanvas(
-                            image: placeholder,
-                            file: file,
-                            availableSize: proxy.size
-                        )
-                    } else if model.viewer.showsDelayedLoadingIndicator {
-                        renderingLoadingStateView
-                    } else {
-                        Color.clear
-                    }
+                    loadingOrPlaceholderCanvas(availableSize: proxy.size)
                 case .renderFailed(_, let message):
                     BrowserStateView(
                         icon: "exclamationmark.octagon",
@@ -131,11 +111,27 @@ private struct SingleImageCanvas: View {
             }
             .contentShape(Rectangle())
             .onTapGesture {
-                NSApp.keyWindow?.makeFirstResponder(nil)
+                (model.hostWindow ?? NSApp.keyWindow)?.makeFirstResponder(nil)
             }
             .onChange(of: model.selectedID) { _, _ in
                 clearGesturePreview()
             }
+        }
+    }
+
+    @ViewBuilder
+    private func loadingOrPlaceholderCanvas(availableSize: CGSize) -> some View {
+        if let placeholder = model.viewer.transitionPlaceholderImage,
+           let file = model.selectedFile {
+            placeholderCanvas(
+                image: placeholder,
+                file: file,
+                availableSize: availableSize
+            )
+        } else if model.viewer.showsDelayedLoadingIndicator {
+            renderingLoadingStateView
+        } else {
+            Color.clear
         }
     }
 

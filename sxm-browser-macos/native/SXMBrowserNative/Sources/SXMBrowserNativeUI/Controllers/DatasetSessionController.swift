@@ -12,6 +12,9 @@ public final class DatasetSessionController {
         let warnings: MetadataWarningCollection
     }
 
+    private static let recentFoldersDefaultsKey = "native.recentFolders"
+    public static let maxRecentFolders = 10
+
     private enum TaskKey {
         static let startup = "startup"
         static let scan = "scan"
@@ -235,6 +238,11 @@ public final class DatasetSessionController {
         }
     }
     @ObservationIgnored internal var securityScopedFolderURL: URL?
+    @ObservationIgnored public weak var hostWindow: NSWindow?
+    @ObservationIgnored public var onUndoLastDeletionRequested: (() -> Void)?
+    @ObservationIgnored public internal(set) var didReceiveExplicitOpenURL = false
+    @ObservationIgnored public internal(set) var didReceiveExplicitFileOpen = false
+    public private(set) var recentFolderURLs: [URL] = []
 
     @ObservationIgnored internal var associatedSpectraProvider: ((SXMMetadata) -> [SpectroscopyFile])?
     @ObservationIgnored internal var associatedDATFilenamesProvider: ((SXMMetadata) -> [String])?
@@ -267,6 +275,7 @@ public final class DatasetSessionController {
             fallback: false,
             from: userDefaults
         )
+        self.recentFolderURLs = Self.loadRecentFolders(from: userDefaults)
     }
 
     deinit {
@@ -702,6 +711,12 @@ public final class DatasetSessionController {
             showMetadataWarningDetails()
         case .revealCorruptBackup:
             revealCorruptMetadataBackupInFinder()
+        case .undoLastDeletion:
+            if let onUndoLastDeletionRequested {
+                onUndoLastDeletionRequested()
+            } else {
+                hostWindow?.undoManager?.undo()
+            }
         }
     }
 
@@ -853,9 +868,22 @@ public final class DatasetSessionController {
         metadataWarnings = next
     }
 
-    // MARK: - Folder Opening, Startup, & Metadata Preparation
+    // MARK: - Folder Opening, Startup, Recent Folders & Metadata Preparation
+
+    public var canRefreshCurrentFolder: Bool {
+        folder != nil && canOpenFolder && !isLoading
+    }
+
+    public func markExternalOpenReceived(isFileURL: Bool) {
+        didReceiveExplicitOpenURL = true
+        if isFileURL {
+            didReceiveExplicitFileOpen = true
+        }
+        cancelStartupLookup()
+    }
 
     public func openStartupFolder() {
+        guard !didReceiveExplicitOpenURL else { return }
         cancelStartupLookup()
         let requestID = UUID()
         startupRequestID = requestID
@@ -889,7 +917,45 @@ public final class DatasetSessionController {
             chooseFolder()
             return
         }
-        openFolder(folder, selecting: selection?.selectedFile?.path)
+        openFolder(
+            folder,
+            selecting: selection?.selectedFile?.path,
+            preserveCurrentMode: true
+        )
+    }
+
+    public func refreshCurrentFolder() {
+        guard canOpenFolder else {
+            reportValidationRejection(
+                title: "Import in progress",
+                message: "Wait for the metadata import to finish before refreshing.",
+                severity: .warning
+            )
+            return
+        }
+        guard let folder else {
+            reportValidationRejection(
+                title: "No folder open",
+                message: "Open a folder before refreshing.",
+                severity: .information
+            )
+            return
+        }
+        openFolder(
+            folder,
+            selecting: selection?.selectedFile?.path,
+            preserveCurrentMode: true
+        )
+    }
+
+    public func openExternalURL(_ url: URL) {
+        var isDirectory: ObjCBool = false
+        let isSupportedFile = FileManager.default.fileExists(
+            atPath: url.path,
+            isDirectory: &isDirectory
+        ) && !isDirectory.boolValue && ["sxm", "dat"].contains(url.pathExtension.lowercased())
+        markExternalOpenReceived(isFileURL: isSupportedFile)
+        openDroppedURL(url)
     }
 
     public func openDroppedURL(_ url: URL) {
@@ -911,8 +977,11 @@ public final class DatasetSessionController {
             return
         }
         if isDirectory.boolValue {
+            didReceiveExplicitOpenURL = true
             openFolder(url)
         } else if ["sxm", "dat"].contains(url.pathExtension.lowercased()) {
+            didReceiveExplicitOpenURL = true
+            didReceiveExplicitFileOpen = true
             openFolder(url.deletingLastPathComponent(), selecting: url)
         } else {
             reportValidationRejection(
@@ -923,7 +992,11 @@ public final class DatasetSessionController {
         }
     }
 
-    public func openFolder(_ url: URL, selecting selectedPath: URL? = nil) {
+    public func openFolder(
+        _ url: URL,
+        selecting selectedPath: URL? = nil,
+        preserveCurrentMode: Bool = false
+    ) {
         guard canOpenFolder else {
             reportValidationRejection(
                 title: "Import in progress",
@@ -933,7 +1006,51 @@ public final class DatasetSessionController {
             return
         }
         cancelStartupLookup()
-        beginOpeningFolder(url, selecting: selectedPath)
+        beginOpeningFolder(
+            url,
+            selecting: selectedPath,
+            preserveCurrentMode: preserveCurrentMode
+        )
+    }
+
+    public func recordRecentFolder(_ url: URL) {
+        let standardized = url.standardizedFileURL
+        let standardizedPath = standardized.path
+        guard !standardizedPath.isEmpty else { return }
+        var updated = recentFolderURLs.filter {
+            $0.standardizedFileURL.path != standardizedPath
+        }
+        updated.insert(standardized, at: 0)
+        if updated.count > Self.maxRecentFolders {
+            updated.removeSubrange(Self.maxRecentFolders..<updated.count)
+        }
+        recentFolderURLs = updated
+        userDefaults.set(
+            updated.map(\.path),
+            forKey: Self.recentFoldersDefaultsKey
+        )
+    }
+
+    public func clearRecentFolders() {
+        recentFolderURLs = []
+        userDefaults.removeObject(forKey: Self.recentFoldersDefaultsKey)
+    }
+
+    private static func loadRecentFolders(from defaults: UserDefaults) -> [URL] {
+        let rawPaths = defaults.stringArray(forKey: recentFoldersDefaultsKey) ?? []
+        var seen: Set<String> = []
+        var loaded: [URL] = []
+        for rawPath in rawPaths {
+            guard !rawPath.isEmpty else { continue }
+            let url = URL(fileURLWithPath: rawPath, isDirectory: true).standardizedFileURL
+            if seen.insert(url.path).inserted {
+                loaded.append(url)
+                if loaded.count >= maxRecentFolders {
+                    break
+                }
+            }
+        }
+        return loaded
     }
 
     internal func beginOpeningFolder(
@@ -943,7 +1060,8 @@ public final class DatasetSessionController {
         existingBookmark: Data? = nil,
         initialMetadataWarnings: MetadataWarningCollection = MetadataWarningCollection(),
         initialCorruptBackupURL: URL? = nil,
-        initialRecoveryBanner: UserNotice? = nil
+        initialRecoveryBanner: UserNotice? = nil,
+        preserveCurrentMode: Bool = false
     ) {
         scanTask?.cancel()
         metadataTransfer?.cancelMetadataTransfer(clearImportWorkflow: true)
@@ -1015,6 +1133,7 @@ public final class DatasetSessionController {
                         openedURL.path,
                         forKey: BrowserDefaults.lastFolder
                     )
+                    recordRecentFolder(openedURL)
                 }
 
                 let metadataPreparation: DatasetMetadataPreparation
@@ -1124,13 +1243,41 @@ public final class DatasetSessionController {
                 spectroscopy?.restoreHiddenSpectrumVisibility()
                 spectroscopy?.applySpectrumAssociations(associations)
 
+                var resolvedSelectedPath = selectedPath
+                var explicitTargetSpectrum: SpectroscopyFile?
+                if let selectedPath {
+                    let standardizedTarget = selectedPath.standardizedFileURL
+                    if let matchedSpectrum = spectroscopyReport.items.first(where: {
+                        $0.path.standardizedFileURL == standardizedTarget
+                    }) {
+                        explicitTargetSpectrum = matchedSpectrum
+                        if let parentID = spectroscopy?.spectrumParentIDBySpectrumID[matchedSpectrum.id],
+                           let parentFile = sxmReport.items.first(where: { $0.id == parentID }) {
+                            resolvedSelectedPath = parentFile.path
+                        }
+                    }
+                }
+
                 let opensDroppedFileInSingleMode = selection?.restoreInitialSelection(
-                    explicitSelectedPath: selectedPath,
+                    explicitSelectedPath: resolvedSelectedPath,
                     session: activeDatasetSession,
                     userDefaults: userDefaults
                 ) ?? false
 
-                spectroscopy?.reconcileSingleSpectroscopyState()
+                if let explicitTargetSpectrum {
+                    if spectroscopy?.spectrumParentIDBySpectrumID[explicitTargetSpectrum.id] != nil {
+                        spectroscopy?.focusSingleSpectrum(explicitTargetSpectrum)
+                        if opensDroppedFileInSingleMode,
+                           let spectroscopy,
+                           !spectroscopy.singleSpectroscopyState.isExpanded {
+                            spectroscopy.setSingleSpectroscopyDrawerExpanded(true)
+                        }
+                    } else {
+                        spectroscopy?.sidebarSelectedSpectrumIDs = [explicitTargetSpectrum.id]
+                    }
+                } else {
+                    spectroscopy?.reconcileSingleSpectroscopyState()
+                }
                 viewer?.applyDefaultsFromSelection()
                 datasetLoadState = .ready
                 selection?.persistLastSelectedPathIfNeeded(
@@ -1188,7 +1335,7 @@ public final class DatasetSessionController {
                         message: loadedSummary
                     )
                 }
-                if opensDroppedFileInSingleMode {
+                if !preserveCurrentMode && opensDroppedFileInSingleMode {
                     viewer?.setMode(.single)
                 } else if viewer?.mode == .single {
                     viewer?.refreshSelectedImage(resetScale: true)
@@ -1807,13 +1954,28 @@ public final class DatasetSessionController {
     }
 
     internal func startupRequestIsCurrent(_ requestID: UUID) -> Bool {
-        !Task.isCancelled && startupRequestID == requestID
+        !Task.isCancelled && startupRequestID == requestID && !didReceiveExplicitOpenURL
     }
 
     internal func cancelStartupLookup() {
         startupTask?.cancel()
         startupTask = nil
         startupRequestID = nil
+    }
+
+    public func tearDown() {
+        trackedTasks.cancelAll()
+        startupTask = nil
+        startupRequestID = nil
+        scanTask = nil
+        metadataMutationTask = nil
+        metadataMutationID = nil
+        filenameSearchTask = nil
+        toastDismissTask = nil
+        isDeletingFiles = false
+        metadataTransfer?.cancelMetadataTransfer(clearImportWorkflow: false)
+        stopSecurityScopedFolderAccess()
+        hostWindow = nil
     }
 
     internal func createFolderBookmark(for folderURL: URL) async throws -> Data? {

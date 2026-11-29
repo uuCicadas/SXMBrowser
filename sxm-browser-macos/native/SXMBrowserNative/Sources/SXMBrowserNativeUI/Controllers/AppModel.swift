@@ -13,6 +13,7 @@ public final class AppModel {
     public static let sidebarWidthRange: ClosedRange<CGFloat> = 220...460
     public static let inspectorWidthRange: ClosedRange<CGFloat> = 260...430
 
+    public let services: SharedAppServices
     public let dataset: DatasetSessionController
     public let selectionController: SelectionController
     public let viewer: ImageViewerController
@@ -23,6 +24,8 @@ public final class AppModel {
     public let curvePipeline: SpectroscopyCurvePipeline
 
     public private(set) var menuCommandState = MenuCommandState()
+    public internal(set) var isTextInputFocused = false
+    @ObservationIgnored public internal(set) weak var hostWindow: NSWindow?
 
     public var sidebarWidth: CGFloat = BrowserDefaults.loadCGFloat(
         BrowserDefaults.sidebarWidth,
@@ -60,29 +63,36 @@ public final class AppModel {
     internal var defersViewportGeometry: Bool { splitLayoutInteracting || viewportResizing }
 
     public init(
-        metadataStore: DatasetMetadataStore = DatasetMetadataStore(),
+        services: SharedAppServices = .shared,
+        metadataStore: DatasetMetadataStore? = nil,
         legacyTagMigrator: LegacyTagMigrator? = nil,
-        folderBookmarker: any FolderBookmarking = MacOSFolderBookmarker(),
-        renderCoordinator: RenderCoordinator = RenderCoordinator(),
+        folderBookmarker: (any FolderBookmarking)? = nil,
+        renderCoordinator: RenderCoordinator? = nil,
         thumbnailPipeline: ThumbnailPipeline? = nil,
         curvePipeline: SpectroscopyCurvePipeline? = nil,
         persistsLastFolder: Bool = true,
         userDefaults: UserDefaults = .standard
     ) {
+        self.services = services
+        let resolvedMetadataStore = metadataStore ?? services.metadataStore
+        let resolvedBookmarker = folderBookmarker ?? MacOSFolderBookmarker()
+        let resolvedRenderCoordinator = renderCoordinator ?? RenderCoordinator(
+            makeMatrixCache: { services.matrixCache }
+        )
         let dataset = DatasetSessionController(
-            metadataStore: metadataStore,
+            metadataStore: resolvedMetadataStore,
             legacyTagMigrator: legacyTagMigrator,
-            folderBookmarker: folderBookmarker,
+            folderBookmarker: resolvedBookmarker,
             persistsLastFolder: persistsLastFolder,
             userDefaults: userDefaults
         )
         let selectionController = SelectionController(dataset: dataset)
         let viewer = ImageViewerController(
-            renderCoordinator: renderCoordinator,
+            renderCoordinator: resolvedRenderCoordinator,
             userDefaults: userDefaults
         )
         let spectroscopy = SpectroscopyController()
-        let thumbnails = thumbnailPipeline ?? ThumbnailPipeline(renderCoordinator: renderCoordinator)
+        let thumbnails = thumbnailPipeline ?? ThumbnailPipeline(renderCoordinator: resolvedRenderCoordinator)
         let curvePipeline = curvePipeline ?? SpectroscopyCurvePipeline()
         let tagAndDeletion = TagAndDeletionController(
             dataset: dataset,
@@ -154,7 +164,7 @@ public final class AppModel {
 
         viewer.onSTMPreviewPaletteChanged = { [weak thumbnails] in thumbnails?.invalidateAll() }
         viewer.onHistogramBinsChanged = { [weak viewer] in viewer?.histogramBinsChanged() }
-        renderCoordinator.onEvent = { [weak viewer] event in viewer?.handleRenderCoordinatorEvent(event) }
+        resolvedRenderCoordinator.onEvent = { [weak viewer] event in viewer?.handleRenderCoordinatorEvent(event) }
 
         let syncMenu: () -> Void = { [weak self] in self?.syncMenuCommandState() }
         dataset.onMenuStateInvalidated = syncMenu
@@ -274,7 +284,8 @@ public final class AppModel {
             searchIsActive: !appliedFilenameSearch.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
             isSingleMode: mode == .single,
             selectedFileID: selectedID,
-            renderState: selectedRenderState
+            renderState: selectedRenderState,
+            hasTransitionPlaceholder: viewer.hasTransitionPlaceholder
         )
     }
 
@@ -285,8 +296,10 @@ public final class AppModel {
     public func openStartupFolder() { dataset.openStartupFolder() }
     public func chooseFolder() { dataset.chooseFolder() }
     public func retryCurrentFolder() { dataset.retryCurrentFolder() }
+    public func refreshCurrentFolder() { dataset.refreshCurrentFolder() }
     public func openDroppedURL(_ url: URL) { dataset.openDroppedURL(url) }
-    public func openFolder(_ url: URL, selecting selectedPath: URL? = nil) { dataset.openFolder(url, selecting: selectedPath) }
+    public func openExternalURL(_ url: URL) { dataset.openExternalURL(url) }
+    public func openFolder(_ url: URL, selecting selectedPath: URL? = nil, preserveCurrentMode: Bool = false) { dataset.openFolder(url, selecting: selectedPath, preserveCurrentMode: preserveCurrentMode) }
     internal func prepareDatasetMetadata(for folderURL: URL, preferredDatasetID: UUID?, existingBookmark: Data?, initialWarnings: MetadataWarningCollection) async throws -> DatasetSessionController.DatasetMetadataPreparation { try await dataset.prepareDatasetMetadata(for: folderURL, preferredDatasetID: preferredDatasetID, existingBookmark: existingBookmark, initialWarnings: initialWarnings) }
     public func revealSelectedFileInFinder() { dataset.revealSelectedFileInFinder() }
     public func revealSelectedFilesInFinder() { dataset.revealSelectedFilesInFinder() }
@@ -363,6 +376,13 @@ public final class AppModel {
     public func cachedFrequencyShiftBounds(for key: FrequencyShiftBoundsKey) -> FrequencyShiftBounds? { viewer.cachedFrequencyShiftBounds(for: key) }
     public func loadFrequencyShiftBounds(for file: SXMMetadata, key: FrequencyShiftBoundsKey) async -> FrequencyShiftBounds? { await viewer.loadFrequencyShiftBounds(for: file, key: key) }
     public func exportPNG() { viewer.exportPNG() }
+    @discardableResult
+    public func copySelectedImageToPasteboard(pasteboard: NSPasteboard = .general) -> Bool {
+        viewer.copySelectedImageToPasteboard(pasteboard: pasteboard)
+    }
+    @discardableResult
+    public func toggleQuickLookPreview() -> Bool { QuickLookCoordinator.shared.togglePreview(for: self) }
+    public func refreshQuickLookIfVisible() { QuickLookCoordinator.shared.refreshIfVisible(for: self) }
     public func reconcileViewerGeometry(imageSize: CGSize, viewportSize: CGSize) { viewer.reconcileViewerGeometry(imageSize: imageSize, viewportSize: viewportSize, defersViewportGeometry: defersViewportGeometry) }
     public func fitViewer() { viewer.fitViewer() }
     public func showViewerActualSize() { viewer.showViewerActualSize() }
@@ -400,7 +420,63 @@ public final class AppModel {
     internal func applySpectrumAssociations(_ result: SpectroscopyAssociationResult) { spectroscopy.applySpectrumAssociations(result) }
     internal func rebuildSpectrumGroups() { spectroscopy.rebuildSpectrumGroups() }
 
-    // MARK: - Window Layout & Menu State
+    // MARK: - Window Host, Text Focus Guards & Menu State
+
+    public var hasActiveTextInputFocus: Bool {
+        if isTextInputFocused || Self.isTextInputResponder(hostWindow?.firstResponder) {
+            return true
+        }
+        return hostWindow == nil && Self.isTextInputResponder(NSApp?.keyWindow?.firstResponder)
+    }
+
+    public static func isTextInputResponder(_ responder: NSResponder?) -> Bool {
+        if responder is NSText { return true }
+        if let textField = responder as? NSTextField, textField.isEditable { return true }
+        return false
+    }
+
+    public func bindHostWindow(_ window: NSWindow?) {
+        hostWindow = window
+        dataset.hostWindow = window
+        updateFirstResponder(window?.firstResponder)
+    }
+
+    public func updateFirstResponder(_ responder: NSResponder?) {
+        let focused = Self.isTextInputResponder(responder)
+        if isTextInputFocused != focused { isTextInputFocused = focused }
+    }
+
+    public func matchesHostWindowNotification(_ notification: Notification) -> Bool {
+        guard let hostWindow else { return true }
+        return (notification.object as AnyObject?) === hostWindow
+    }
+
+    public func deleteSelectedFilesFromCommand() {
+        guard !hasActiveTextInputFocus else { return }
+        deleteSelectedFiles()
+    }
+
+    @discardableResult
+    public func copySelectedImageFromCommand() -> Bool {
+        guard !hasActiveTextInputFocus else { return false }
+        return copySelectedImageToPasteboard()
+    }
+
+    public func toggleTagFromCommand(atSlot index: Int) {
+        guard !hasActiveTextInputFocus else { return }
+        toggleTag(atSlot: index)
+    }
+
+    public func tearDownWindowResources() {
+        QuickLookCoordinator.shared.tearDownIfActive(for: self)
+        dataset.tearDown()
+        viewer.tearDown()
+        thumbnails.cancelAll()
+        curvePipeline.cancelAll()
+        spectroscopy.clearAllDragPayloads()
+        hostWindow = nil
+        isTextInputFocused = false
+    }
 
     public func updatePaneVisibility(sidebar: Bool, inspector: Bool) {
         if actualSidebarVisible != sidebar { actualSidebarVisible = sidebar }

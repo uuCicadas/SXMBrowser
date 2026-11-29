@@ -21,7 +21,6 @@ struct SidebarView: View {
                     .buttonStyle(.bordered)
                     .controlSize(.regular)
                     .disabled(!model.canOpenFolder)
-                    .keyboardShortcut("o")
 
                     Text(model.searchResultCountText)
                         .font(.caption.monospacedDigit().weight(.medium))

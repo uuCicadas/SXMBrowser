@@ -3,174 +3,317 @@ import SXMBrowserAppCore
 import SXMBrowserNativeUI
 import SwiftUI
 
+private struct WindowRootView: View {
+    @Environment(\.openWindow) private var openWindow
+    let appDelegate: AppTerminationDelegate
+    @State private var model = AppModel()
+
+    var body: some View {
+        ContentView(model: model, appDelegate: appDelegate)
+            .onAppear {
+                appDelegate.openNewWindowHandler = { [openWindow] in
+                    openWindow(id: "browser")
+                }
+                appDelegate.attach(model: model)
+            }
+            .onDisappear {
+                model.tearDownWindowResources()
+                appDelegate.detach(model: model)
+            }
+            .onOpenURL { url in
+                appDelegate.handleSwiftUIOpenURL(url, for: model)
+            }
+    }
+}
+
 @main
 struct SXMBrowserNativeApp: App {
     @NSApplicationDelegateAdaptor(AppTerminationDelegate.self) private var appDelegate
-    @State private var model = AppModel()
 
     var body: some Scene {
-        WindowGroup {
-            ContentView(model: model)
+        WindowGroup(id: "browser") {
+            WindowRootView(appDelegate: appDelegate)
         }
+        .handlesExternalEvents(matching: [])
         .windowStyle(.titleBar)
         .windowToolbarStyle(.unifiedCompact(showsTitle: true))
         .commands {
             ToolbarCommands()
+            BrowserCommands(appDelegate: appDelegate)
+        }
+    }
+}
 
-            CommandGroup(replacing: .newItem) {
-                Button("Open Folder…") {
-                    model.chooseFolder()
-                }
-                .keyboardShortcut("o")
-                .disabled(!model.canOpenFolder)
+private struct BrowserCommands: Commands {
+    let appDelegate: AppTerminationDelegate
+    @FocusedValue(\.appModel) private var focusedModel
+    @FocusedValue(\.menuCommandState) private var focusedMenuState
 
-                Button("Show in Finder") {
-                    model.revealSelectedFilesInFinder()
-                }
-                .disabled(model.selectedCount == 0)
+    private var activeModel: AppModel? {
+        focusedModel ?? appDelegate.activeModel()
+    }
+
+    private var menuState: MenuCommandState {
+        focusedMenuState ?? activeModel?.menuCommandState ?? MenuCommandState()
+    }
+
+    private var isTextInputFocused: Bool {
+        activeModel?.hasActiveTextInputFocus ?? false
+    }
+
+    var body: some Commands {
+        CommandGroup(replacing: .newItem) {
+            Button("Open Folder…") {
+                activeModel?.chooseFolder()
             }
+            .keyboardShortcut("o")
+            .disabled(!menuState.canOpenFolder || activeModel == nil)
 
-            CommandGroup(replacing: .importExport) {
-                Button("Export PNG…") {
-                    model.exportPNG()
-                }
-                .keyboardShortcut("e", modifiers: [.command, .shift])
-                .disabled(model.selectedImage == nil)
+            openRecentMenu
 
-                Divider()
+            Divider()
 
-                Button("Export Metadata…") {
-                    model.exportMetadata()
-                }
-                .disabled(!model.canExportMetadata)
-
-                Button("Import Metadata…") {
-                    model.importMetadata()
-                }
-                .disabled(!model.canImportMetadata)
+            Button("Refresh") {
+                activeModel?.refreshCurrentFolder()
             }
+            .keyboardShortcut("r", modifiers: [.command])
+            .disabled(!(activeModel?.dataset.canRefreshCurrentFolder ?? false))
 
-            CommandGroup(after: .pasteboard) {
-                Button("Select All") {
-                    model.selectAll()
-                }
-                .keyboardShortcut("a")
-
-                Button("Move Selected SXM Files to Trash…") {
-                    model.deleteSelectedFiles()
-                }
-                .keyboardShortcut(.delete, modifiers: [.command])
-                .disabled(!model.canDeleteSelection)
-
-                Divider()
-
-                Button("Find Files…") {
-                    model.requestFilenameSearchFocus()
-                }
-                .keyboardShortcut("f", modifiers: [.command])
+            Button("Show in Finder") {
+                activeModel?.revealSelectedFilesInFinder()
             }
+            .keyboardShortcut("r", modifiers: [.command, .shift])
+            .disabled(!menuState.hasSelection)
 
-            CommandGroup(before: .toolbar) {
-                Picker("Browser View", selection: Binding(
-                    get: { model.mode },
-                    set: { model.setMode($0) }
-                )) {
-                    Text("Grid").tag(BrowserMode.grid)
-                    Text("Single Image").tag(BrowserMode.single)
-                }
-                .pickerStyle(.inline)
-
-                Divider()
-
-                Button("Previous File") {
-                    model.stepSelection(-1)
-                }
-                .disabled(!model.canStepSelection(by: -1))
-
-                Button("Next File") {
-                    model.stepSelection(1)
-                }
-                .disabled(!model.canStepSelection(by: 1))
-
-                Divider()
-
-                imageZoomMenu
-
-                Picker("Grid Density", selection: $model.gridDensity) {
-                    Text("Compact").tag(GridDensity.compact)
-                    Text("Comfortable").tag(GridDensity.comfortable)
-                    Text("Large").tag(GridDensity.large)
-                }
-                .disabled(model.mode != .grid)
-
-                Button(
-                    model.showsGridSpectroscopyCards
-                        ? "Hide Spectrum Cards in Grid"
-                        : "Show Spectrum Cards in Grid"
-                ) {
-                    model.toggleGridSpectroscopyCards()
-                }
-                .disabled(model.mode != .grid || model.spectra.isEmpty)
-
-                Divider()
+            Button("Quick Look") {
+                _ = activeModel?.toggleQuickLookPreview()
             }
+            .disabled(!menuState.hasSelection || isTextInputFocused)
+        }
 
-            CommandGroup(replacing: .sidebar) {
-                Button(model.actualSidebarVisible ? "Hide File List" : "Show File List") {
-                    model.toggleSidebar()
+        CommandGroup(replacing: .importExport) {
+            Button("Export PNG…") {
+                activeModel?.exportPNG()
+            }
+            .keyboardShortcut("e", modifiers: [.command, .shift])
+            .disabled(!menuState.hasSelectedImage)
+
+            Divider()
+
+            Button("Export Metadata…") {
+                activeModel?.exportMetadata()
+            }
+            .disabled(!menuState.canExportMetadata)
+
+            Button("Import Metadata…") {
+                activeModel?.importMetadata()
+            }
+            .disabled(!menuState.canImportMetadata)
+        }
+
+        CommandGroup(after: .pasteboard) {
+            Button("Copy Image") {
+                _ = activeModel?.copySelectedImageFromCommand()
+            }
+            .keyboardShortcut("c", modifiers: [.command])
+            .disabled(!menuState.hasSelectedImage || isTextInputFocused)
+
+            Button("Move Selected SXM Files to Trash…") {
+                activeModel?.deleteSelectedFilesFromCommand()
+            }
+            .keyboardShortcut(.delete, modifiers: [.command])
+            .disabled(!menuState.canDeleteSelection || isTextInputFocused)
+
+            Divider()
+
+            Button("Find Files…") {
+                activeModel?.requestFilenameSearchFocus()
+            }
+            .keyboardShortcut("f", modifiers: [.command])
+            .disabled(activeModel == nil)
+        }
+
+        CommandGroup(before: .toolbar) {
+            Toggle(
+                "Grid",
+                isOn: Binding(
+                    get: { menuState.mode == .grid },
+                    set: { isOn in
+                        if isOn { activeModel?.setMode(.grid) }
+                    }
+                )
+            )
+            .keyboardShortcut("1", modifiers: [.command])
+            .disabled(activeModel == nil)
+
+            Toggle(
+                "Single Image",
+                isOn: Binding(
+                    get: { menuState.mode == .single },
+                    set: { isOn in
+                        if isOn { activeModel?.setMode(.single) }
+                    }
+                )
+            )
+            .keyboardShortcut("2", modifiers: [.command])
+            .disabled(activeModel == nil)
+
+            Divider()
+
+            Button("Previous File") {
+                activeModel?.stepSelection(-1)
+            }
+            .keyboardShortcut("[", modifiers: [.command])
+            .disabled(!menuState.canStepBackward)
+
+            Button("Next File") {
+                activeModel?.stepSelection(1)
+            }
+            .keyboardShortcut("]", modifiers: [.command])
+            .disabled(!menuState.canStepForward)
+
+            Divider()
+
+            imageZoomMenu
+
+            Toggle(
+                "Lock Color Scale Across Files",
+                isOn: Binding(
+                    get: { menuState.isScaleLockedAcrossFiles },
+                    set: { activeModel?.viewer.setScaleLockedAcrossFiles($0) }
+                )
+            )
+            .keyboardShortcut("l", modifiers: [.command])
+            .disabled(activeModel == nil)
+
+            Picker(
+                "Grid Density",
+                selection: Binding(
+                    get: { activeModel?.gridDensity ?? .comfortable },
+                    set: { activeModel?.gridDensity = $0 }
+                )
+            ) {
+                Text("Compact").tag(GridDensity.compact)
+                Text("Comfortable").tag(GridDensity.comfortable)
+                Text("Large").tag(GridDensity.large)
+            }
+            .disabled(menuState.mode != .grid || activeModel == nil)
+
+            Button(
+                menuState.showsGridSpectroscopyCards
+                    ? "Hide Spectrum Cards in Grid"
+                    : "Show Spectrum Cards in Grid"
+            ) {
+                activeModel?.toggleGridSpectroscopyCards()
+            }
+            .disabled(menuState.mode != .grid || !menuState.hasSpectra)
+
+            Divider()
+        }
+
+        CommandGroup(replacing: .sidebar) {
+            Button(menuState.actualSidebarVisible ? "Hide File List" : "Show File List") {
+                activeModel?.toggleSidebar()
+            }
+            .keyboardShortcut("s", modifiers: [.command, .control])
+            .disabled(activeModel == nil)
+
+            Button(menuState.actualInspectorVisible ? "Hide Inspector" : "Show Inspector") {
+                activeModel?.toggleInspector()
+            }
+            .keyboardShortcut("i", modifiers: [.command, .option])
+            .disabled(activeModel == nil)
+
+            Divider()
+
+            Button("Reset Layout") {
+                activeModel?.resetLayout()
+            }
+            .keyboardShortcut("0", modifiers: [.command, .option])
+            .disabled(activeModel == nil)
+        }
+
+        CommandMenu("Tags") {
+            let tags = activeModel?.tags ?? []
+            ForEach(0..<9, id: \.self) { slot in
+                let title = tags.indices.contains(slot)
+                    ? "Toggle “\(tags[slot].name)”"
+                    : "Tag Slot \(slot + 1)"
+                Button(title) {
+                    activeModel?.toggleTagFromCommand(atSlot: slot)
                 }
-                .keyboardShortcut("1", modifiers: [.command, .option])
-
-                Button(model.actualInspectorVisible ? "Hide Inspector" : "Show Inspector") {
-                    model.toggleInspector()
-                }
-                .keyboardShortcut("2", modifiers: [.command, .option])
-
-                Divider()
-
-                Button("Reset Layout") {
-                    model.resetLayout()
-                }
-                .keyboardShortcut("0", modifiers: [.command, .option])
+                .keyboardShortcut(
+                    KeyEquivalent(Character("\(slot + 1)")),
+                    modifiers: [.option]
+                )
+                .disabled(!menuState.hasSelection || isTextInputFocused)
             }
         }
+    }
+
+    private var openRecentMenu: some View {
+        Menu("Open Recent") {
+            let recents = activeModel?.dataset.recentFolderURLs ?? []
+            if recents.isEmpty {
+                Text("No Recent Folders")
+            } else {
+                ForEach(recents, id: \.self) { url in
+                    Button(recentFolderMenuTitle(for: url, allURLs: recents)) {
+                        activeModel?.openFolder(url)
+                    }
+                    .disabled(!menuState.canOpenFolder)
+                }
+                Divider()
+                Button("Clear Menu") {
+                    activeModel?.dataset.clearRecentFolders()
+                }
+            }
+        }
+    }
+
+    private func recentFolderMenuTitle(for url: URL, allURLs: [URL]) -> String {
+        let name = url.lastPathComponent
+        let hasDuplicateName = allURLs.count { $0.lastPathComponent == name } > 1
+        guard hasDuplicateName else { return name }
+        let parent = url.deletingLastPathComponent().lastPathComponent
+        return parent.isEmpty ? url.path : "\(name) — \(parent)"
     }
 
     private var imageZoomMenu: some View {
         Menu("Image Zoom") {
             Button("Fit Image to Window") {
-                model.fitViewer()
+                activeModel?.fitViewer()
             }
             .keyboardShortcut("9", modifiers: [.command])
-            .disabled(!model.canAdjustViewerTransform)
+            .disabled(!menuState.canAdjustViewerTransform)
 
             Button("Actual Size (100%)") {
-                model.showViewerActualSize()
+                activeModel?.showViewerActualSize()
             }
             .keyboardShortcut("0", modifiers: [.command])
-            .disabled(!model.canAdjustViewerTransform)
+            .disabled(!menuState.canAdjustViewerTransform)
 
             Divider()
 
             Button("Zoom In") {
-                model.zoomViewerIn()
+                activeModel?.zoomViewerIn()
             }
-            .keyboardShortcut("+", modifiers: [.command])
-            .disabled(!model.canZoomViewerIn)
+            .keyboardShortcut("=", modifiers: [.command])
+            .disabled(!menuState.canZoomViewerIn)
 
             Button("Zoom Out") {
-                model.zoomViewerOut()
+                activeModel?.zoomViewerOut()
             }
             .keyboardShortcut("-", modifiers: [.command])
-            .disabled(!model.canZoomViewerOut)
+            .disabled(!menuState.canZoomViewerOut)
 
             Divider()
 
             ForEach([0.25, 0.5, 1, 2, 4, 8, 16], id: \.self) { scale in
                 Button("\(Int(scale * 100))%") {
-                    model.setViewerScale(scale)
+                    activeModel?.setViewerScale(scale)
                 }
-                .disabled(!model.canAdjustViewerTransform)
+                .disabled(!menuState.canAdjustViewerTransform)
             }
         }
     }

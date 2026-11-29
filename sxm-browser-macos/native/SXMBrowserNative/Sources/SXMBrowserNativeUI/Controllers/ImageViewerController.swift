@@ -1,6 +1,7 @@
 import AppKit
 import CoreGraphics
 import Foundation
+import ImageIO
 import Observation
 import SXMBrowserAppCore
 import SXMBrowserCore
@@ -150,6 +151,7 @@ public final class ImageViewerController {
         }
     }
     @ObservationIgnored private let trackedTasks = TrackedTaskBag()
+    @ObservationIgnored private let quickLookTempFiles = QuickLookTempFileBag()
 
     @ObservationIgnored internal weak var dataset: DatasetSessionController?
     @ObservationIgnored internal weak var selection: SelectionController?
@@ -177,6 +179,7 @@ public final class ImageViewerController {
 
     deinit {
         trackedTasks.cancelAll()
+        quickLookTempFiles.removeAll()
     }
 
     public var currentRenderConfiguration: SelectedRenderConfiguration {
@@ -996,6 +999,169 @@ public final class ImageViewerController {
         return "\(base)__\(channel)__\(selectedDirection.rawValue)__\(selectedProcessing.rawValue).png"
     }
 
+    // MARK: - Copy Image (U-09) & Quick Look PNG Export (S-12)
+
+    @discardableResult
+    public func copySelectedImageToPasteboard(
+        pasteboard: NSPasteboard = .general
+    ) -> Bool {
+        guard let selectedFile = selection?.selectedFile,
+              let frame = renderedFrame,
+              frame.request.fileID == selectedFile.id else {
+            dataset?.reportValidationRejection(
+                title: "No rendered image",
+                message: "Open an image in Single view before copying.",
+                severity: .information
+            )
+            return false
+        }
+        guard let pngData = Self.encodeCGImage(frame.image, as: .png),
+              let tiffData = Self.encodeCGImage(frame.image, as: .tiff) else {
+            dataset?.reportValidationRejection(
+                title: "Copy failed",
+                message: "Could not encode the current image.",
+                severity: .error
+            )
+            return false
+        }
+
+        pasteboard.clearContents()
+        let item = NSPasteboardItem()
+        item.setData(pngData, forType: .png)
+        item.setData(tiffData, forType: .tiff)
+        guard pasteboard.writeObjects([item]) else {
+            dataset?.reportValidationRejection(
+                title: "Copy failed",
+                message: "Could not write image data to the Clipboard.",
+                severity: .error
+            )
+            return false
+        }
+
+        dataset?.status = "Copied \(selectedFile.filename) to Clipboard."
+        dataset?.presentToast(
+            title: "Image copied",
+            message: selectedFile.filename
+        )
+        return true
+    }
+
+    public func writeQuickLookPNGFromRenderedFrame(
+        for file: SXMMetadata
+    ) throws -> URL? {
+        guard let frame = renderedFrame,
+              frame.request.fileID == file.id,
+              let pngData = Self.encodeCGImage(frame.image, as: .png) else {
+            return nil
+        }
+        return try writeQuickLookTemporaryPNG(pngData, for: file)
+    }
+
+    public func prepareQuickLookPNGURL(for file: SXMMetadata) async throws -> URL {
+        if let immediateURL = try writeQuickLookPNGFromRenderedFrame(for: file) {
+            return immediateURL
+        }
+        let coordinator = renderCoordinator
+        let expectedRevision = coordinator.datasetRevision
+        let options = quickLookRenderOptions(for: file)
+        let matrix = try await coordinator.matrix(
+            for: file,
+            key: MatrixKey(
+                channel: options.channel,
+                direction: options.direction
+            ),
+            priority: .userInitiated
+        )
+        try Task.checkCancellation()
+        guard coordinator.datasetRevision == expectedRevision else {
+            throw CancellationError()
+        }
+        let pngData = try await runDetachedCancellable(priority: .userInitiated) {
+            try SXMRenderer.pngData(
+                matrix: matrix,
+                options: options,
+                cancellation: .task
+            )
+        }
+        try Task.checkCancellation()
+        return try writeQuickLookTemporaryPNG(pngData, for: file)
+    }
+
+    public func cleanupQuickLookTempFiles() {
+        quickLookTempFiles.removeAll()
+    }
+
+    internal var trackedQuickLookTempFileCount: Int {
+        quickLookTempFiles.count
+    }
+
+    private func writeQuickLookTemporaryPNG(
+        _ data: Data,
+        for file: SXMMetadata
+    ) throws -> URL {
+        let base = file.filename.replacingOccurrences(
+            of: ".sxm",
+            with: "",
+            options: [.caseInsensitive, .anchored],
+            range: nil
+        )
+        let sanitizedBase = base.replacingOccurrences(of: "/", with: "-")
+        let url = FileManager.default.temporaryDirectory.appendingPathComponent(
+            "sxm-quicklook-\(sanitizedBase)-\(UUID().uuidString).png",
+            isDirectory: false
+        )
+        try data.write(to: url, options: .atomic)
+        quickLookTempFiles.append(url)
+        return url
+    }
+
+    private func quickLookRenderOptions(for file: SXMMetadata) -> RenderOptions {
+        let usesCurrentSelection = selection?.selectedID == file.id
+            && !selectedChannel.isEmpty
+            && file.channels.contains(where: { $0.name == selectedChannel })
+        if usesCurrentSelection {
+            return RenderOptions(
+                channel: selectedChannel,
+                direction: selectedDirection,
+                processing: selectedProcessing,
+                palette: selectedPalette,
+                vmin: scaleMin,
+                vmax: scaleMax,
+                invert: invertPalette
+            )
+        }
+        let resolved = resolvedChannelAndDirection(for: file)
+        let channelName = resolved?.channel ?? file.defaultChannel ?? file.channels.first?.name ?? ""
+        let direction = resolved?.direction ?? .fwd
+        return RenderOptions(
+            channel: channelName,
+            direction: direction,
+            processing: defaultProcessing(for: channelName),
+            palette: previewPalette(for: channelName),
+            invert: false
+        )
+    }
+
+    internal static func encodeCGImage(
+        _ image: CGImage,
+        as type: UTType
+    ) -> Data? {
+        guard let mutableData = CFDataCreateMutable(nil, 0),
+              let destination = CGImageDestinationCreateWithData(
+                  mutableData,
+                  type.identifier as CFString,
+                  1,
+                  nil
+              ) else {
+            return nil
+        }
+        CGImageDestinationAddImage(destination, image, nil)
+        guard CGImageDestinationFinalize(destination) else {
+            return nil
+        }
+        return mutableData as Data
+    }
+
     // MARK: - RenderCoordinator Event Handling & ±1 Prefetch
 
     internal func histogramBinsChanged() {
@@ -1160,12 +1326,25 @@ public final class ImageViewerController {
         cancelPrefetch()
         cancelDelayedLoadingIndicator()
         cancelPNGExport()
+        cleanupQuickLookTempFiles()
         clearFrequencyShiftBoundsCache()
         transitionPlaceholderImage = nil
         transitionPlaceholderIsPriorFrame = false
         isRendering = false
         viewerTransform = ViewerTransform()
         selectedRenderState = .idle
+        invalidateActiveRender(clearFrame: true)
+    }
+
+    public func tearDown() {
+        trackedTasks.cancelAll()
+        selectionRenderDebounceTask = nil
+        prefetchTask = nil
+        delayedLoadingTask = nil
+        pngExportTask = nil
+        showsDelayedLoadingIndicator = false
+        isRendering = false
+        cleanupQuickLookTempFiles()
         invalidateActiveRender(clearFrame: true)
     }
 
@@ -1419,5 +1598,32 @@ public final class ImageViewerController {
     internal static func channelDisplayPreferencesDefaultsKey(datasetID: UUID) -> String {
         "\(BrowserDefaults.channelDisplayPreferencesByDataset)."
             + datasetID.uuidString.lowercased()
+    }
+}
+
+private final class QuickLookTempFileBag: @unchecked Sendable {
+    private let lock = NSLock()
+    private var urls: [URL] = []
+
+    var count: Int {
+        lock.lock()
+        defer { lock.unlock() }
+        return urls.count
+    }
+
+    func append(_ url: URL) {
+        lock.lock()
+        urls.append(url)
+        lock.unlock()
+    }
+
+    func removeAll() {
+        lock.lock()
+        let pending = urls
+        urls.removeAll()
+        lock.unlock()
+        for url in pending {
+            try? FileManager.default.removeItem(at: url)
+        }
     }
 }

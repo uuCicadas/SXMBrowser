@@ -4,19 +4,64 @@ import SXMBrowserCore
 import SwiftUI
 import UniformTypeIdentifiers
 
+private struct FocusedAppModelKey: FocusedValueKey {
+    typealias Value = AppModel
+}
+
+private struct FocusedMenuCommandStateKey: FocusedValueKey {
+    typealias Value = MenuCommandState
+}
+
+public extension FocusedValues {
+    var appModel: AppModel? {
+        get { self[FocusedAppModelKey.self] }
+        set { self[FocusedAppModelKey.self] = newValue }
+    }
+
+    var menuCommandState: MenuCommandState? {
+        get { self[FocusedMenuCommandStateKey.self] }
+        set { self[FocusedMenuCommandStateKey.self] = newValue }
+    }
+}
+
 public struct ContentView: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @SceneStorage("browser.mode") private var storedBrowserModeRawValue = BrowserMode.grid.rawValue
     @Bindable var model: AppModel
+    private let appDelegate: AppTerminationDelegate?
     @State private var isDropTargeted = false
     @FocusState private var isFilenameSearchFocused: Bool
 
-    public init(model: AppModel) {
+    public init(model: AppModel, appDelegate: AppTerminationDelegate? = nil) {
         self.model = model
+        self.appDelegate = appDelegate
+    }
+
+    internal static func initialBrowserMode(
+        storedSceneModeRawValue: String,
+        hasExplicitFileURL: Bool
+    ) -> BrowserMode? {
+        guard !hasExplicitFileURL else { return nil }
+        return BrowserMode(rawValue: storedSceneModeRawValue)
     }
 
     public var body: some View {
         workspaceContent
             .background(AppTheme.page)
+            .background {
+                WindowAccessor(
+                    onWindowChange: { window in
+                        model.bindHostWindow(window)
+                    },
+                    onFirstResponderChange: { responder in
+                        model.updateFirstResponder(responder)
+                    },
+                    onWindowWillClose: {
+                        model.tearDownWindowResources()
+                        appDelegate?.detach(model: model)
+                    }
+                )
+            }
             .overlay { dropTargetOverlay }
             .browserMotion(.feedback, value: isDropTargeted)
             .overlay(alignment: .bottom) { toastOverlay }
@@ -27,6 +72,9 @@ public struct ContentView: View {
             .toolbar(id: "SXM Browser.MainToolbar") {
                 BrowserToolbar(model: model)
             }
+            .focusedSceneValue(\.appModel, model)
+            .focusedSceneValue(\.menuCommandState, model.menuCommandState)
+            .focusedValue(\.appModel, model)
             .onDrop(of: [UTType.fileURL.identifier], isTargeted: $isDropTargeted) { providers in
                 handleFileDrop(providers)
             }
@@ -42,19 +90,36 @@ public struct ContentView: View {
             ) {
                 MetadataImportPreviewSheet(model: model)
             }
-            .onAppear { model.openStartupFolder() }
+            .onAppear {
+                appDelegate?.attach(model: model)
+                if let restoredMode = Self.initialBrowserMode(
+                    storedSceneModeRawValue: storedBrowserModeRawValue,
+                    hasExplicitFileURL: model.dataset.didReceiveExplicitFileOpen
+                ) {
+                    model.setMode(restoredMode)
+                }
+                model.openStartupFolder()
+            }
+            .onChange(of: model.mode) { _, newMode in
+                storedBrowserModeRawValue = newMode.rawValue
+            }
+            .onChange(of: model.selectedID) { _, _ in
+                model.refreshQuickLookIfVisible()
+            }
             .onReceive(
                 NotificationCenter.default.publisher(
                     for: NSWindow.willStartLiveResizeNotification
                 )
-            ) { _ in
+            ) { notification in
+                guard model.matchesHostWindowNotification(notification) else { return }
                 model.setViewportResizing(true)
             }
             .onReceive(
                 NotificationCenter.default.publisher(
                     for: NSWindow.didEndLiveResizeNotification
                 )
-            ) { _ in
+            ) { notification in
+                guard model.matchesHostWindowNotification(notification) else { return }
                 model.setViewportResizing(false)
             }
             .onChange(
@@ -70,7 +135,7 @@ public struct ContentView: View {
             ) { _, requestID in
                 guard requestID != nil else { return }
                 isFilenameSearchFocused = false
-                NSApp.keyWindow?.makeFirstResponder(nil)
+                (model.hostWindow ?? NSApp.keyWindow)?.makeFirstResponder(nil)
             }
     }
 
@@ -335,6 +400,8 @@ private extension NoticeAction {
             "Details"
         case .revealCorruptBackup:
             "Reveal Backup"
+        case .undoLastDeletion:
+            "Undo"
         }
     }
 
@@ -352,6 +419,95 @@ private extension NoticeAction {
             "Review metadata issues"
         case .revealCorruptBackup:
             "Reveal the backed-up corrupt metadata file in Finder"
+        case .undoLastDeletion:
+            "Undo the last file deletion and restore metadata"
+        }
+    }
+}
+
+private struct WindowAccessor: NSViewRepresentable {
+    let onWindowChange: @MainActor (NSWindow?) -> Void
+    let onFirstResponderChange: @MainActor (NSResponder?) -> Void
+    let onWindowWillClose: @MainActor () -> Void
+
+    func makeNSView(context: Context) -> WindowAccessorView {
+        let view = WindowAccessorView()
+        view.onWindowChange = onWindowChange
+        view.onFirstResponderChange = onFirstResponderChange
+        view.onWindowWillClose = onWindowWillClose
+        return view
+    }
+
+    func updateNSView(_ nsView: WindowAccessorView, context: Context) {
+        nsView.onWindowChange = onWindowChange
+        nsView.onFirstResponderChange = onFirstResponderChange
+        nsView.onWindowWillClose = onWindowWillClose
+    }
+
+    static func dismantleNSView(_ nsView: WindowAccessorView, coordinator: ()) {
+        nsView.stopObserving()
+    }
+}
+
+@MainActor
+private final class WindowAccessorView: NSView {
+    var onWindowChange: (@MainActor (NSWindow?) -> Void)?
+    var onFirstResponderChange: (@MainActor (NSResponder?) -> Void)?
+    var onWindowWillClose: (@MainActor () -> Void)?
+
+    nonisolated(unsafe) private var responderObservation: NSKeyValueObservation?
+    nonisolated(unsafe) private var closeObserver: NSObjectProtocol?
+
+    deinit {
+        responderObservation?.invalidate()
+        if let closeObserver {
+            NotificationCenter.default.removeObserver(closeObserver)
+        }
+    }
+
+    override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        stopObserving()
+        guard let currentWindow = window else {
+            DispatchQueue.main.async { [weak self] in
+                guard let self, self.window == nil else { return }
+                self.onWindowChange?(nil)
+            }
+            return
+        }
+
+        DispatchQueue.main.async { [weak self, weak currentWindow] in
+            guard let self, let currentWindow, self.window === currentWindow else { return }
+            self.onWindowChange?(currentWindow)
+        }
+
+        responderObservation = currentWindow.observe(
+            \.firstResponder,
+            options: [.initial, .new]
+        ) { [weak self] observedWindow, _ in
+            Task { @MainActor [weak self, weak observedWindow] in
+                guard let self, let observedWindow, self.window === observedWindow else { return }
+                self.onFirstResponderChange?(observedWindow.firstResponder)
+            }
+        }
+
+        closeObserver = NotificationCenter.default.addObserver(
+            forName: NSWindow.willCloseNotification,
+            object: currentWindow,
+            queue: .main
+        ) { [weak self] _ in
+            MainActor.assumeIsolated {
+                self?.onWindowWillClose?()
+            }
+        }
+    }
+
+    func stopObserving() {
+        responderObservation?.invalidate()
+        responderObservation = nil
+        if let closeObserver {
+            NotificationCenter.default.removeObserver(closeObserver)
+            self.closeObserver = nil
         }
     }
 }

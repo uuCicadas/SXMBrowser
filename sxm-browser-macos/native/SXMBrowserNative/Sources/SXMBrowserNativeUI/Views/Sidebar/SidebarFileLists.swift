@@ -423,6 +423,13 @@ struct SpectroscopySidebarRow: View {
                         Text(spectrum.kind.label)
                             .font(.caption2)
                             .foregroundStyle(.secondary)
+                        if let missingTargetFilename {
+                            Text("Missing target: \(missingTargetFilename)")
+                                .font(.caption2)
+                                .foregroundStyle(.secondary)
+                                .lineLimit(1)
+                                .truncationMode(.middle)
+                        }
                     }
 
                     Spacer(minLength: 0)
@@ -488,7 +495,28 @@ struct SpectroscopySidebarRow: View {
         .onDrag {
             NSItemProvider(object: model.dragToken(for: spectrum) as NSString)
         }
+        .contextMenu {
+            if associationResolution != .automaticAllowed {
+                Button {
+                    model.resetManualSpectrumAssociations(for: [spectrum])
+                } label: {
+                    Label("Reset to Automatic Association", systemImage: "arrow.uturn.backward")
+                }
+                .disabled(!model.canAssociateSpectra)
+            }
+        }
         .help("\(spectrum.filename) — Drag to associate with an SXM file")
+    }
+
+    private var associationResolution: ManualSpectrumAssociationResolution {
+        model.manualAssociationResolution(for: spectrum)
+    }
+
+    private var missingTargetFilename: String? {
+        guard case .missingManualTarget(let sxmPath) = associationResolution else {
+            return nil
+        }
+        return URL(fileURLWithPath: sxmPath.rawValue).lastPathComponent
     }
 
     private var isFocused: Bool {

@@ -844,9 +844,9 @@ public final class SpectroscopyController {
             return
         }
 
-        var datPaths: Set<DatasetRelativePath> = []
+        var collectedTargetIDs: Set<SpectroscopyFile.ID> = []
         for spectrum in targets {
-            guard let path = session.pathIndex.datPath(for: spectrum.id) else {
+            guard session.pathIndex.datPath(for: spectrum.id) != nil else {
                 dataset.reportValidationRejection(
                     title: "Spectrum not indexed",
                     message: "“\(spectrum.filename)” is not in the active dataset.",
@@ -854,13 +854,17 @@ public final class SpectroscopyController {
                 )
                 return
             }
-            datPaths.insert(path)
+            collectedTargetIDs.insert(spectrum.id)
         }
+        let targetIDs = collectedTargetIDs
 
-        let existingMatches = session.verifiedRecord.manualAssociations.filter {
-            datPaths.contains($0.datPath)
-        }
-        guard !existingMatches.isEmpty else {
+        let pathIndex = session.pathIndex
+        let preflightPlan = ManualAssociationRemovalPlan(
+            datIDs: targetIDs,
+            pathIndex: pathIndex,
+            existing: session.verifiedRecord.manualAssociations
+        )
+        guard preflightPlan.removedCount > 0 else {
             dataset.reportValidationRejection(
                 title: "Already automatic",
                 message: "Selected spectra already use automatic association.",
@@ -869,9 +873,8 @@ public final class SpectroscopyController {
             return
         }
 
-        let removedCount = existingMatches.count
+        let removedCount = preflightPlan.removedCount
         let updatedAt = Date()
-        let pathsToRemove = datPaths
         let successMessage =
             "Restored automatic association for \(removedCount) spectrum file"
             + (removedCount == 1 ? "" : "s")
@@ -881,11 +884,13 @@ public final class SpectroscopyController {
             successMessage: successMessage,
             failurePrefix: "Manual spectrum association could not be reset",
             mutation: { record in
-                let remaining = record.manualAssociations.filter {
-                    !pathsToRemove.contains($0.datPath)
-                }
+                let plan = ManualAssociationRemovalPlan(
+                    datIDs: targetIDs,
+                    pathIndex: pathIndex,
+                    existing: record.manualAssociations
+                )
                 try record.replaceManualAssociations(
-                    with: remaining,
+                    with: plan.associations,
                     updatedAt: updatedAt
                 )
             },
