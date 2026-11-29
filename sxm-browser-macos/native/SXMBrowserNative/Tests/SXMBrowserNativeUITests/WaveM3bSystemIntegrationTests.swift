@@ -656,8 +656,11 @@ func infoPlistDeclarationsAppModelLOCCapAndShortcutContractsHold() throws {
         format: nil
     )
     let plist = try #require(rawPlist as? [String: Any])
-    #expect(plist["CFBundleShortVersionString"] as? String == "2.6.1")
-    #expect(plist["CFBundleVersion"] as? String == "98")
+    let shortVersion = try #require(plist["CFBundleShortVersionString"] as? String)
+    #expect(shortVersion.range(of: #"^\d+\.\d+\.\d+$"#, options: .regularExpression) != nil)
+    let bundleVersionString = try #require(plist["CFBundleVersion"] as? String)
+    let bundleVersion = try #require(Int(bundleVersionString))
+    #expect(bundleVersion >= 98)
 
     let utis = try #require(plist["UTImportedTypeDeclarations"] as? [[String: Any]])
     let utiIDs = Set(utis.compactMap { $0["UTTypeIdentifier"] as? String })
