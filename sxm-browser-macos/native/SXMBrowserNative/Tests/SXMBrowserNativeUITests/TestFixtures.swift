@@ -1,4 +1,4 @@
-import AppKit
+import CoreGraphics
 import Foundation
 import SXMBrowserCore
 
@@ -32,8 +32,20 @@ func makeTestSXM(
     )
 }
 
-func makeTestImage() -> NSImage {
-    NSImage(size: NSSize(width: 16, height: 16))
+func makeTestImage(width: Int = 16, height: Int = 16) -> CGImage {
+    let resolvedWidth = max(1, width)
+    let resolvedHeight = max(1, height)
+    let colorSpace = CGColorSpace(name: CGColorSpace.sRGB)!
+    let context = CGContext(
+        data: nil,
+        width: resolvedWidth,
+        height: resolvedHeight,
+        bitsPerComponent: 8,
+        bytesPerRow: resolvedWidth * 4,
+        space: colorSpace,
+        bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+    )!
+    return context.makeImage()!
 }
 
 final class LockedFlag: @unchecked Sendable {

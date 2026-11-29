@@ -41,7 +41,7 @@ func thumbnailPipelineProcessesWaitingViewportRequestsLIFO() async {
     let harness = ThumbnailPipelineHarness()
     let pipeline = ThumbnailPipeline(concurrencyLimit: 4) { file, _, _, _, _, _ in
         await harness.recordStart(file.filename)
-        return UncheckedSendableImage(makeTestImage())
+        return makeTestImage()
     }
 
     let initialFiles = (1...4).map { makeTestSXM(filename: "init_\($0).sxm") }
@@ -121,7 +121,7 @@ func thumbnailPipelineDeduplicatesAndCancelsOnlyWhenAllWaitersCancel() async {
             cancellationObserved.trigger()
             return nil
         }
-        return UncheckedSendableImage(makeTestImage())
+        return makeTestImage()
     }
 
     let sharedFile = makeTestSXM(filename: "shared.sxm")
@@ -188,7 +188,7 @@ func thumbnailPipelineInvalidateAllEvictsCachedImages() async {
     var renderCount = 0
     let pipeline = ThumbnailPipeline(concurrencyLimit: 4) { _, _, _, _, _, _ in
         renderCount += 1
-        return UncheckedSendableImage(makeTestImage())
+        return makeTestImage()
     }
 
     let file = makeTestSXM(filename: "cache_test.sxm")

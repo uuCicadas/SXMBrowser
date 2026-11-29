@@ -279,38 +279,6 @@ struct MissingDataBackdrop: View {
     }
 }
 
-func compact(_ value: Double) -> String {
-    if value == 0 { return "0" }
-    let absValue = abs(value)
-
-    let prefixes: [(Double, String)] = [
-        (1e9, "G"),
-        (1e6, "M"),
-        (1e3, "k"),
-        (1.0, ""),
-        (1e-3, "m"),
-        (1e-6, "u"),
-        (1e-9, "n"),
-        (1e-12, "p"),
-    ]
-
-    if let prefix = prefixes.first(where: { absValue >= $0.0 }) {
-        let scaled = value / prefix.0
-        let magnitude = abs(scaled)
-        let format: String
-        if magnitude >= 100 {
-            format = "%.0f%@"
-        } else if magnitude >= 10 {
-            format = "%.2g%@"
-        } else {
-            format = "%.3g%@"
-        }
-        return String(format: format, scaled, prefix.1)
-    }
-
-    return String(format: "%.3e", value)
-}
-
 private struct CursorModifier: ViewModifier {
     let cursor: NSCursor
     @State private var isPushed = false

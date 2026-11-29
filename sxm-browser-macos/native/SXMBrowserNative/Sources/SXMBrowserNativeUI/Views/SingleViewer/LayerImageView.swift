@@ -1,13 +1,19 @@
 import AppKit
+import CoreGraphics
 import QuartzCore
 import SwiftUI
 
-/// Draws an `NSImage` through a Core Animation layer.
+/// Draws a `CGImage` or `NSImage` through a Core Animation layer.
 ///
 /// Pane resizing, panning, and zooming only update layer geometry, so the
 /// bitmap is composited on the GPU instead of being resampled by SwiftUI on
 /// every frame.
 struct LayerImageView: NSViewRepresentable {
+    enum Source {
+        case cgImage(CGImage)
+        case nsImage(NSImage)
+    }
+
     enum Scaling {
         /// Explicit image-point scale with a top-left translation.
         case transform(scale: CGFloat, translation: CGPoint)
@@ -15,16 +21,36 @@ struct LayerImageView: NSViewRepresentable {
         case aspectFit
     }
 
-    var image: NSImage
+    var source: Source
     var scaling: Scaling
     var filter: CALayerContentsFilter
+
+    init(
+        image: CGImage,
+        scaling: Scaling,
+        filter: CALayerContentsFilter
+    ) {
+        self.source = .cgImage(image)
+        self.scaling = scaling
+        self.filter = filter
+    }
+
+    init(
+        image: NSImage,
+        scaling: Scaling,
+        filter: CALayerContentsFilter
+    ) {
+        self.source = .nsImage(image)
+        self.scaling = scaling
+        self.filter = filter
+    }
 
     func makeNSView(context: Context) -> LayerImageNSView {
         LayerImageNSView()
     }
 
     func updateNSView(_ nsView: LayerImageNSView, context: Context) {
-        nsView.apply(image: image, scaling: scaling, filter: filter)
+        nsView.apply(source: source, scaling: scaling, filter: filter)
     }
 }
 
@@ -69,25 +95,41 @@ final class LayerImageNSView: NSView {
     }
 
     func apply(
-        image: NSImage,
+        source: LayerImageView.Source,
         scaling: LayerImageView.Scaling,
         filter: CALayerContentsFilter
     ) {
-        if loadedImage !== image {
-            loadedImage = image
-            if let contents = Self.contents(of: image) {
-                loadedContents = contents
-                imageLayer.contents = contents
+        switch source {
+        case .cgImage(let cgImage):
+            if loadedImage != nil || loadedContents !== cgImage {
+                loadedImage = nil
+                loadedContents = cgImage
+                imageLayer.contents = cgImage
                 imageLayer.bounds = CGRect(
                     origin: .zero,
                     size: CGSize(
-                        width: contents.width,
-                        height: contents.height
+                        width: cgImage.width,
+                        height: cgImage.height
                     )
                 )
-            } else {
-                loadedContents = nil
-                imageLayer.contents = nil
+            }
+        case .nsImage(let image):
+            if loadedImage !== image {
+                loadedImage = image
+                if let contents = Self.contents(of: image) {
+                    loadedContents = contents
+                    imageLayer.contents = contents
+                    imageLayer.bounds = CGRect(
+                        origin: .zero,
+                        size: CGSize(
+                            width: contents.width,
+                            height: contents.height
+                        )
+                    )
+                } else {
+                    loadedContents = nil
+                    imageLayer.contents = nil
+                }
             }
         }
         imageLayer.magnificationFilter = filter

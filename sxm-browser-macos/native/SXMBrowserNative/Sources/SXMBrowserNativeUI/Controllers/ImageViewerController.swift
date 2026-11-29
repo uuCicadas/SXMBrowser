@@ -70,11 +70,19 @@ public final class ImageViewerController {
     public var scaleLocked = false
     public var scaleMin: Double?
     public var scaleMax: Double?
-    public internal(set) var renderedFrame: CoordinatorRenderedFrame?
+    public internal(set) var renderedFrame: CoordinatorRenderedFrame? {
+        didSet {
+            updateCachedRenderedImage(for: renderedFrame)
+        }
+    }
     public internal(set) var selectedRenderState: SelectedRenderState<SXMMetadata.ID> = .idle
     public internal(set) var viewerTransform = ViewerTransform()
 
     @ObservationIgnored public let renderCoordinator: RenderCoordinator
+    @ObservationIgnored private var cachedRenderedImage: (
+        cgImage: CGImage,
+        nsImage: NSImage
+    )?
     @ObservationIgnored internal var inFlightCoalescedRequestID: UUID?
     @ObservationIgnored internal var hasPendingScaleRender = false
     @ObservationIgnored internal var pendingViewerGeometry: (
@@ -108,10 +116,33 @@ public final class ImageViewerController {
     }
 
     public func renderedImage(for selectedID: SXMMetadata.ID?) -> NSImage? {
-        guard let selectedID, renderedFrame?.request.fileID == selectedID else {
+        guard let selectedID,
+              let frame = renderedFrame,
+              frame.request.fileID == selectedID else {
             return nil
         }
-        return renderedFrame?.image
+        if let cached = cachedRenderedImage, cached.cgImage === frame.image {
+            return cached.nsImage
+        }
+        updateCachedRenderedImage(for: frame)
+        return cachedRenderedImage?.nsImage
+    }
+
+    private func updateCachedRenderedImage(for frame: CoordinatorRenderedFrame?) {
+        guard let frame else {
+            cachedRenderedImage = nil
+            return
+        }
+        if let cached = cachedRenderedImage, cached.cgImage === frame.image {
+            return
+        }
+        cachedRenderedImage = (
+            cgImage: frame.image,
+            nsImage: NSImage(
+                cgImage: frame.image,
+                size: NSSize(width: frame.image.width, height: frame.image.height)
+            )
+        )
     }
 
     public func renderedStats(for selectedID: SXMMetadata.ID?) -> HistogramStats? {

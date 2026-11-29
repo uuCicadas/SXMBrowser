@@ -13,6 +13,7 @@ public enum NoticeAction: String, Equatable, Hashable, Sendable {
     case showInFinder
     case showScanIssues
     case showMetadataDetails
+    case revealCorruptBackup
 }
 
 public struct UserNotice: Identifiable, Equatable, Sendable {

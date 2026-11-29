@@ -1,4 +1,5 @@
 import AppKit
+import CoreGraphics
 import Foundation
 import Observation
 import SXMBrowserAppCore
@@ -14,11 +15,11 @@ public final class ThumbnailPipeline {
         _ processing: ProcessingMode,
         _ palette: PaletteName,
         _ invert: Bool
-    ) async -> UncheckedSendableImage?
+    ) async -> CGImage?
 
     private struct ThumbnailTaskEntry {
         let token: UUID
-        let task: Task<UncheckedSendableImage?, Never>
+        let task: Task<CGImage?, Never>
         var waiterIDs: Set<UUID>
     }
 
@@ -56,12 +57,10 @@ public final class ThumbnailPipeline {
                         transparentMissingValues: true
                     )
                     return try await runDetachedCancellable(priority: .utility) {
-                        UncheckedSendableImage(
-                            try SXMRenderer.renderImage(
-                                matrix: matrix,
-                                options: options,
-                                cancellation: .task
-                            )
+                        try SXMRenderer.renderImage(
+                            matrix: matrix,
+                            options: options,
+                            cancellation: .task
                         )
                     }
                 } catch {
@@ -127,7 +126,7 @@ public final class ThumbnailPipeline {
             entry = existing
         } else {
             let token = UUID()
-            let task = Task { @MainActor [weak self] () -> UncheckedSendableImage? in
+            let task = Task { @MainActor [weak self] () -> CGImage? in
                 guard let self else { return nil }
                 return await self.generateThumbnail(
                     for: file,
@@ -148,8 +147,8 @@ public final class ThumbnailPipeline {
             entry = created
         }
 
-        let image = await withTaskCancellationHandler {
-            await entry.task.value?.image
+        let cgImage = await withTaskCancellationHandler {
+            await entry.task.value
         } onCancel: {
             Task { @MainActor [weak self] in
                 self?.cancelThumbnailWaiter(
@@ -167,7 +166,17 @@ public final class ThumbnailPipeline {
                 thumbnailTasks[key] = current
             }
         }
-        return Task.isCancelled ? nil : image
+        guard !Task.isCancelled, let cgImage else { return nil }
+        if let cached = thumbnailCache.object(forKey: key as NSString) {
+            return cached
+        }
+        let image = Self.wrapImage(cgImage)
+        thumbnailCache.setObject(
+            image,
+            forKey: key as NSString,
+            cost: Self.estimatedImageCost(cgImage)
+        )
+        return image
     }
 
     public func invalidateAll() {
@@ -217,7 +226,7 @@ public final class ThumbnailPipeline {
         processing: ProcessingMode,
         palette: PaletteName,
         invert: Bool
-    ) async -> UncheckedSendableImage? {
+    ) async -> CGImage? {
         guard await thumbnailLimiter.acquire() else {
             return nil
         }
@@ -228,7 +237,7 @@ public final class ThumbnailPipeline {
         }
 
         if Task.isCancelled { return nil }
-        guard let rendered = await imageRenderer(
+        guard let cgImage = await imageRenderer(
             file,
             channel,
             direction,
@@ -238,19 +247,24 @@ public final class ThumbnailPipeline {
         ) else {
             return nil
         }
-        let image = rendered.image
         if Task.isCancelled { return nil }
+        let image = Self.wrapImage(cgImage)
         thumbnailCache.setObject(
             image,
             forKey: cacheKey as NSString,
-            cost: Self.estimatedImageCost(image)
+            cost: Self.estimatedImageCost(cgImage)
         )
-        return UncheckedSendableImage(image)
+        return cgImage
     }
 
-    private static func estimatedImageCost(_ image: NSImage) -> Int {
-        let width = max(1, Int(image.size.width.rounded(.up)))
-        let height = max(1, Int(image.size.height.rounded(.up)))
-        return width * height * 4
+    private static func wrapImage(_ cgImage: CGImage) -> NSImage {
+        NSImage(
+            cgImage: cgImage,
+            size: NSSize(width: cgImage.width, height: cgImage.height)
+        )
+    }
+
+    private static func estimatedImageCost(_ image: CGImage) -> Int {
+        max(1, image.width) * max(1, image.height) * 4
     }
 }

@@ -333,6 +333,8 @@ private extension NoticeAction {
             "Show in Finder"
         case .showScanIssues, .showMetadataDetails:
             "Details"
+        case .revealCorruptBackup:
+            "Reveal Backup"
         }
     }
 
@@ -348,6 +350,8 @@ private extension NoticeAction {
             "Review skipped or partially read files"
         case .showMetadataDetails:
             "Review metadata issues"
+        case .revealCorruptBackup:
+            "Reveal the backed-up corrupt metadata file in Finder"
         }
     }
 }
