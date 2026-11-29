@@ -122,6 +122,19 @@ public enum ScalePreset: String, CaseIterable, Identifiable, Sendable {
     }
 }
 
+public enum PaletteApplicationScope: String, CaseIterable, Identifiable, Sendable {
+    case currentImage
+    case allSimilarChannels
+
+    public var id: String { rawValue }
+    public var label: String {
+        switch self {
+        case .currentImage: "Current image only"
+        case .allSimilarChannels: "All similar channels"
+        }
+    }
+}
+
 public enum MetadataImportWorkflowPhase: Equatable {
     case loading
     case preview
@@ -207,6 +220,10 @@ internal enum BrowserDefaults {
     static let sidebarVisible = "native.sidebarVisible"
     static let inspectorVisible = "native.inspectorVisible"
     static let stmPreviewPalette = "native.stmPreviewPalette"
+    static let afmPreviewPalette = "native.afmPreviewPalette"
+    static let paletteScope = "native.paletteScope"
+    static let showsScreenColorbar = "native.showsScreenColorbar"
+    static let showsHoverReadout = "native.showsHoverReadout"
     static let lastFolder = "native.lastFolder"
     static let histogramBins = "native.histogramBins"
     static let gridDensity = "native.gridDensity"

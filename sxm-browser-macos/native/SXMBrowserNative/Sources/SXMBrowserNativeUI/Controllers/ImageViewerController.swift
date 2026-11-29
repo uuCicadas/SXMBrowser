@@ -56,8 +56,43 @@ public final class ImageViewerController {
                 forKey: BrowserDefaults.stmPreviewPalette
             )
             if stmPreviewPalette != oldValue {
-                onSTMPreviewPaletteChanged?()
+                notifyPreviewPaletteChanged()
             }
+        }
+    }
+    public var afmPreviewPalette: PaletteName {
+        didSet {
+            userDefaults.set(
+                afmPreviewPalette.rawValue,
+                forKey: BrowserDefaults.afmPreviewPalette
+            )
+            if afmPreviewPalette != oldValue {
+                notifyPreviewPaletteChanged()
+            }
+        }
+    }
+    public var paletteScope: PaletteApplicationScope {
+        didSet {
+            userDefaults.set(
+                paletteScope.rawValue,
+                forKey: BrowserDefaults.paletteScope
+            )
+        }
+    }
+    public var showsScreenColorbar: Bool {
+        didSet {
+            userDefaults.set(
+                showsScreenColorbar,
+                forKey: BrowserDefaults.showsScreenColorbar
+            )
+        }
+    }
+    public var showsHoverReadout: Bool {
+        didSet {
+            userDefaults.set(
+                showsHoverReadout,
+                forKey: BrowserDefaults.showsHoverReadout
+            )
         }
     }
     public var invertPalette = false
@@ -169,6 +204,27 @@ public final class ImageViewerController {
             fallback: .duskViolet,
             from: userDefaults
         )
+        self.afmPreviewPalette = BrowserDefaults.loadPalette(
+            BrowserDefaults.afmPreviewPalette,
+            fallback: .gray,
+            from: userDefaults
+        )
+        if let rawScope = userDefaults.string(forKey: BrowserDefaults.paletteScope),
+           let scope = PaletteApplicationScope(rawValue: rawScope) {
+            self.paletteScope = scope
+        } else {
+            self.paletteScope = .currentImage
+        }
+        self.showsScreenColorbar = BrowserDefaults.loadBool(
+            BrowserDefaults.showsScreenColorbar,
+            fallback: false,
+            from: userDefaults
+        )
+        self.showsHoverReadout = BrowserDefaults.loadBool(
+            BrowserDefaults.showsHoverReadout,
+            fallback: false,
+            from: userDefaults
+        )
         self.histogramBins = BrowserDefaults.loadInt(
             BrowserDefaults.histogramBins,
             fallback: 256,
@@ -197,7 +253,7 @@ public final class ImageViewerController {
     }
 
     public func previewPalette(for channelName: String) -> PaletteName {
-        classifyChannel(channelName).usesSTMPalette ? stmPreviewPalette : .gray
+        classifyChannel(channelName).usesSTMPalette ? stmPreviewPalette : afmPreviewPalette
     }
 
     public func selectedChannelInfo(for file: SXMMetadata? = nil) -> SXMChannel? {
@@ -378,6 +434,79 @@ public final class ImageViewerController {
             refreshSelectedImage(resetScale: false)
         } else {
             invalidateActiveRender(clearFrame: false)
+        }
+    }
+
+    public func applyPalette(
+        _ palette: PaletteName,
+        scope: PaletteApplicationScope? = nil
+    ) {
+        if let scope, paletteScope != scope {
+            paletteScope = scope
+        }
+        let resolvedScope = scope ?? paletteScope
+        let activeChannel = resolvedActiveChannelForPalette
+        let usesSTMPalette = activeChannel.isEmpty
+            ? true
+            : classifyChannel(activeChannel).usesSTMPalette
+
+        selectedPalette = palette
+        if !selectedChannel.isEmpty {
+            persistCurrentChannelDisplayPreference()
+        }
+        if resolvedScope == .allSimilarChannels {
+            syncSimilarChannelPreviewPalette(palette, usesSTMPalette: usesSTMPalette)
+        }
+        if mode == .single {
+            refreshSelectedImage(resetScale: false)
+        } else {
+            invalidateActiveRender(clearFrame: false)
+        }
+    }
+
+    public func setPaletteScope(_ scope: PaletteApplicationScope) {
+        paletteScope = scope
+        guard scope == .allSimilarChannels else { return }
+        let activeChannel = resolvedActiveChannelForPalette
+        let usesSTMPalette = activeChannel.isEmpty
+            ? true
+            : classifyChannel(activeChannel).usesSTMPalette
+        syncSimilarChannelPreviewPalette(selectedPalette, usesSTMPalette: usesSTMPalette)
+    }
+
+    private var resolvedActiveChannelForPalette: String {
+        if !selectedChannel.isEmpty {
+            return selectedChannel
+        }
+        return selection?.selectedFile?.defaultChannel
+            ?? selection?.selectedFile?.channels.first?.name
+            ?? ""
+    }
+
+    private func syncSimilarChannelPreviewPalette(
+        _ palette: PaletteName,
+        usesSTMPalette: Bool
+    ) {
+        if usesSTMPalette {
+            if stmPreviewPalette != palette {
+                stmPreviewPalette = palette
+            } else {
+                notifyPreviewPaletteChanged()
+            }
+        } else {
+            if afmPreviewPalette != palette {
+                afmPreviewPalette = palette
+            } else {
+                notifyPreviewPaletteChanged()
+            }
+        }
+    }
+
+    private func notifyPreviewPaletteChanged() {
+        if let onSTMPreviewPaletteChanged {
+            onSTMPreviewPaletteChanged()
+        } else {
+            thumbnails?.invalidateAll()
         }
     }
 
@@ -874,6 +1003,38 @@ public final class ImageViewerController {
     public func zoomViewerOut() {
         guard let scale = nextViewerScale(increasing: false) else { return }
         setViewerScale(scale)
+    }
+
+    public func zoomViewer(
+        by factor: Double,
+        around anchor: ViewerPoint? = nil
+    ) {
+        guard canAdjustViewerTransform(selectedID: selection?.selectedID),
+              factor.isFinite,
+              factor > 0 else {
+            return
+        }
+        var updated = viewerTransform
+        updated.zoom(
+            by: factor,
+            around: anchor ?? updated.viewportSize.center
+        )
+        guard updated != viewerTransform else { return }
+        viewerTransform = updated
+    }
+
+    public func toggleViewerFitOrActualSize(
+        around anchor: ViewerPoint? = nil
+    ) {
+        guard canAdjustViewerTransform(selectedID: selection?.selectedID) else { return }
+        var updated = viewerTransform
+        if updated.mode == .fit {
+            updated.showActualSize(around: anchor ?? updated.viewportSize.center)
+        } else {
+            updated.fit()
+        }
+        guard updated != viewerTransform else { return }
+        viewerTransform = updated
     }
 
     public func commitViewerTransform(_ proposed: ViewerTransform) {

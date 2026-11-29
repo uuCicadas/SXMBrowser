@@ -208,6 +208,10 @@ public final class AppModel {
     public var selectedProcessing: ProcessingMode { get { viewer.selectedProcessing } set { viewer.selectedProcessing = newValue } }
     public var selectedPalette: PaletteName { get { viewer.selectedPalette } set { viewer.selectedPalette = newValue } }
     public var stmPreviewPalette: PaletteName { get { viewer.stmPreviewPalette } set { viewer.stmPreviewPalette = newValue } }
+    public var afmPreviewPalette: PaletteName { get { viewer.afmPreviewPalette } set { viewer.afmPreviewPalette = newValue } }
+    public var paletteScope: PaletteApplicationScope { get { viewer.paletteScope } set { viewer.paletteScope = newValue } }
+    public var showsScreenColorbar: Bool { get { viewer.showsScreenColorbar } set { viewer.showsScreenColorbar = newValue } }
+    public var showsHoverReadout: Bool { get { viewer.showsHoverReadout } set { viewer.showsHoverReadout = newValue } }
     public var invertPalette: Bool { get { viewer.invertPalette } set { viewer.invertPalette = newValue } }
     public var scalePreset: ScalePreset { get { viewer.scalePreset } set { viewer.scalePreset = newValue } }
     public var histogramBins: Int { get { viewer.histogramBins } set { viewer.histogramBins = newValue } }
@@ -365,6 +369,8 @@ public final class AppModel {
 
     public func previewPalette(for channelName: String) -> PaletteName { viewer.previewPalette(for: channelName) }
     public func setSTMPreviewPalette(_ palette: PaletteName) { viewer.setSTMPreviewPalette(palette) }
+    public func applyPalette(_ palette: PaletteName, scope: PaletteApplicationScope? = nil) { viewer.applyPalette(palette, scope: scope) }
+    public func setPaletteScope(_ scope: PaletteApplicationScope) { viewer.setPaletteScope(scope) }
     public func setMode(_ newMode: BrowserMode) { viewer.setMode(newMode) }
     public func controlsChanged(resetScale: Bool = false) { viewer.controlsChanged(resetScale: resetScale) }
     public func channelChanged() { viewer.channelChanged() }
@@ -394,6 +400,8 @@ public final class AppModel {
     public func setViewerScale(_ scale: Double) { viewer.setViewerScale(scale) }
     public func zoomViewerIn() { viewer.zoomViewerIn() }
     public func zoomViewerOut() { viewer.zoomViewerOut() }
+    public func zoomViewer(by factor: Double, around anchor: ViewerPoint? = nil) { viewer.zoomViewer(by: factor, around: anchor) }
+    public func toggleViewerFitOrActualSize(around anchor: ViewerPoint? = nil) { viewer.toggleViewerFitOrActualSize(around: anchor) }
     public func commitViewerTransform(_ proposed: ViewerTransform) { viewer.commitViewerTransform(proposed) }
 
     public func toggleGridSpectroscopyCards() { spectroscopy.toggleGridSpectroscopyCards() }
