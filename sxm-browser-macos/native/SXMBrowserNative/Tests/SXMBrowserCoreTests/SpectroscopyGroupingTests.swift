@@ -268,3 +268,49 @@ func compatibleGroupReadsEquivalentColumnLabelsBySchemaPosition() throws {
     #expect(points.map { $0.x } == [4, 5])
     #expect(points.map { $0.y } == [6, 7])
 }
+
+@Test
+func compatibleGroupColumnSeriesResolvesEquivalentHeadersByIndexAndPointsFilterNonFinite() throws {
+    let sxm = groupingTestSXM()
+    let first = groupingTestSpectrum(
+        filename: "01.dat",
+        kind: .bias,
+        columns: ["Bias (V)", "Current (A)"],
+        values: [[0, 1, 2], [2, 3, 4]]
+    )
+    let second = groupingTestSpectrum(
+        filename: "02.dat",
+        kind: .bias,
+        columns: [" bias (v) ", "current   (a)"],
+        values: [[4, 5, 6], [6, .nan, 8]]
+    )
+    let group = try #require(
+        SpectroscopyGroup.compatibleGroups(
+            sxm: sxm,
+            spectra: [first, second]
+        ).first
+    )
+
+    let series = try #require(
+        group.columnSeries(
+            for: second,
+            xColumn: "Bias (V)",
+            yColumn: "Current (A)"
+        )
+    )
+    #expect(series.x == [4, 5, 6])
+    #expect(series.y.count == 3)
+    #expect(series.y[0] == 6)
+    #expect(series.y[1].isNaN)
+    #expect(series.y[2] == 8)
+
+    let filteredPoints = try #require(
+        group.points(
+            for: second,
+            xColumn: "Bias (V)",
+            yColumn: "Current (A)"
+        )
+    )
+    #expect(filteredPoints.map(\.x) == [4, 6])
+    #expect(filteredPoints.map(\.y) == [6, 8])
+}

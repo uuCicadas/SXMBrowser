@@ -47,6 +47,8 @@ public enum PaletteName: String, CaseIterable, Codable, Sendable {
     case duskViolet
     case ember
     case gray
+    case gwyddion
+    case coolwarm
 
     public var label: String {
         switch self {
@@ -54,6 +56,8 @@ public enum PaletteName: String, CaseIterable, Codable, Sendable {
         case .duskViolet: "Dusk Violet"
         case .ember: "Ember"
         case .gray: "Basic gray"
+        case .gwyddion: "Gwyddion"
+        case .coolwarm: "Coolwarm"
         }
     }
 }

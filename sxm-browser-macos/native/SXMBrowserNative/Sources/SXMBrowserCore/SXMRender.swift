@@ -1,6 +1,7 @@
-import AppKit
 import CoreGraphics
 import Foundation
+import ImageIO
+import UniformTypeIdentifiers
 
 public enum SXMRenderError: LocalizedError {
     case missingMatrix
@@ -204,7 +205,7 @@ public enum SXMRenderer {
         matrix: Matrix,
         options: RenderOptions,
         cancellation: CancellationCheckpoint = .none
-    ) throws -> NSImage {
+    ) throws -> CGImage {
         let processed = try processedMatrix(
             matrix,
             processing: options.processing,
@@ -221,15 +222,11 @@ public enum SXMRenderer {
         matrix: Matrix,
         options: RenderOptions,
         cancellation: CancellationCheckpoint = .none
-    ) throws -> NSImage {
-        let cgImage = try renderProcessedCGImage(
+    ) throws -> CGImage {
+        try renderProcessedCGImage(
             matrix: matrix,
             options: options,
             cancellation: cancellation
-        )
-        return NSImage(
-            cgImage: cgImage,
-            size: NSSize(width: cgImage.width, height: cgImage.height)
         )
     }
 
@@ -249,12 +246,21 @@ public enum SXMRenderer {
             cancellation: cancellation
         )
         try cancellation.check()
-        let rep = NSBitmapImageRep(cgImage: cgImage)
-        guard let png = rep.representation(using: .png, properties: [:]) else {
+        guard let mutableData = CFDataCreateMutable(nil, 0),
+              let destination = CGImageDestinationCreateWithData(
+                  mutableData,
+                  UTType.png.identifier as CFString,
+                  1,
+                  nil
+              ) else {
+            throw SXMRenderError.imageCreationFailed
+        }
+        CGImageDestinationAddImage(destination, cgImage, nil)
+        guard CGImageDestinationFinalize(destination) else {
             throw SXMRenderError.imageCreationFailed
         }
         try cancellation.check()
-        return png
+        return mutableData as Data
     }
 
     private static func renderProcessedCGImage(
@@ -437,6 +443,45 @@ private func lineMeanSubtract(
     return output
 }
 
+private struct RowLinearRegression {
+    let slope: Double
+    let intercept: Double
+    let meanX: Double
+}
+
+private func rowLinearRegression(
+    matrix: Matrix,
+    row y: Int,
+    cancellation: CancellationCheckpoint
+) throws -> RowLinearRegression? {
+    var valid = 0.0
+    var sx = 0.0
+    var sy = 0.0
+    var sxx = 0.0
+    var sxy = 0.0
+    for x in 0..<matrix.width {
+        if x.isMultiple(of: 4_096) {
+            try cancellation.check()
+        }
+        let value = matrix[x, y]
+        if value.isFinite {
+            let dx = Double(x)
+            let dy = Double(value)
+            valid += 1
+            sx += dx
+            sy += dy
+            sxx += dx * dx
+            sxy += dx * dy
+        }
+    }
+    guard valid >= 2 else { return nil }
+    let denominator = valid * sxx - sx * sx
+    let slope = abs(denominator) < .ulpOfOne ? 0 : (valid * sxy - sx * sy) / denominator
+    let intercept = (sy - slope * sx) / valid
+    let meanX = sx / valid
+    return RowLinearRegression(slope: slope, intercept: intercept, meanX: meanX)
+}
+
 /// Removes each scan line's least-squares slope and intercept using finite samples.
 private func lineLinearFit(
     _ matrix: Matrix,
@@ -446,37 +491,20 @@ private func lineLinearFit(
 
     for y in 0..<matrix.height {
         try cancellation.check()
-        var valid = 0.0
-        var sx = 0.0
-        var sy = 0.0
-        var sxx = 0.0
-        var sxy = 0.0
-        for x in 0..<matrix.width {
-            if x.isMultiple(of: 4_096) {
-                try cancellation.check()
-            }
-            let value = matrix[x, y]
-            if value.isFinite {
-                let dx = Double(x)
-                let dy = Double(value)
-                valid += 1
-                sx += dx
-                sy += dy
-                sxx += dx * dx
-                sxy += dx * dy
-            }
+        guard let fit = try rowLinearRegression(
+            matrix: matrix,
+            row: y,
+            cancellation: cancellation
+        ) else {
+            continue
         }
-        if valid < 2 { continue }
-        let denominator = valid * sxx - sx * sx
-        let slope = abs(denominator) < .ulpOfOne ? 0 : (valid * sxy - sx * sy) / denominator
-        let intercept = (sy - slope * sx) / valid
         for x in 0..<matrix.width {
             if x.isMultiple(of: 4_096) {
                 try cancellation.check()
             }
             // Subtract before narrowing so a small residual is not rounded away
             // when the original signal has a much larger constant offset.
-            output[x, y] = Float(Double(matrix[x, y]) - (slope * Double(x) + intercept))
+            output[x, y] = Float(Double(matrix[x, y]) - (fit.slope * Double(x) + fit.intercept))
         }
     }
     return output
@@ -490,35 +518,18 @@ private func lineSlopeSubtract(
 
     for y in 0..<matrix.height {
         try cancellation.check()
-        var valid = 0.0
-        var sx = 0.0
-        var sy = 0.0
-        var sxx = 0.0
-        var sxy = 0.0
-        for x in 0..<matrix.width {
-            if x.isMultiple(of: 4_096) {
-                try cancellation.check()
-            }
-            let value = matrix[x, y]
-            if value.isFinite {
-                let dx = Double(x)
-                let dy = Double(value)
-                valid += 1
-                sx += dx
-                sy += dy
-                sxx += dx * dx
-                sxy += dx * dy
-            }
+        guard let fit = try rowLinearRegression(
+            matrix: matrix,
+            row: y,
+            cancellation: cancellation
+        ) else {
+            continue
         }
-        if valid < 2 { continue }
-        let denominator = valid * sxx - sx * sx
-        let slope = abs(denominator) < .ulpOfOne ? 0 : (valid * sxy - sx * sy) / denominator
-        let meanX = sx / valid
         for x in 0..<matrix.width {
             if x.isMultiple(of: 4_096) {
                 try cancellation.check()
             }
-            output[x, y] = matrix[x, y] - Float(slope * (Double(x) - meanX))
+            output[x, y] = matrix[x, y] - Float(fit.slope * (Double(x) - fit.meanX))
         }
     }
     return output

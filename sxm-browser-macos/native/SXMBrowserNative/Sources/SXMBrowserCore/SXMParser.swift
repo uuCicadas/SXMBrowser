@@ -79,7 +79,7 @@ public final class SXMParser: Sendable {
         )
         let sxmURLs = urls
             .filter { $0.pathExtension.lowercased() == "sxm" }
-            .sorted(by: scanURLOrderedBefore)
+            .sorted(by: SXMScanPathOrdering.orderedBefore)
 
         var output: [SXMMetadata] = []
         var issues: [ScanIssue] = []
@@ -266,10 +266,14 @@ public final class SXMParser: Sendable {
             try Task.checkCancellation()
             let chunk = try handle.read(upToCount: 64 * 1024) ?? Data()
             if chunk.isEmpty { break }
+            let previousCount = buffer.count
             buffer.append(chunk)
-            if let range = buffer.range(of: dataMarker) {
+            let searchStart = max(0, previousCount - (dataMarker.count - 1))
+            if let range = buffer.range(of: dataMarker, in: searchStart..<buffer.count) {
                 let headerData = buffer.subdata(in: 0..<range.lowerBound)
-                let text = String(data: headerData, encoding: .isoLatin1) ?? String(decoding: headerData, as: UTF8.self)
+                let text = String(data: headerData, encoding: .utf8)
+                    ?? String(data: headerData, encoding: .isoLatin1)
+                    ?? String(decoding: headerData, as: UTF8.self)
                 try Task.checkCancellation()
                 return (
                     text,
@@ -572,17 +576,6 @@ public final class SXMParser: Sendable {
     }
 }
 
-private func scanURLOrderedBefore(_ lhs: URL, _ rhs: URL) -> Bool {
-    let filenameOrder = lhs.lastPathComponent.localizedStandardCompare(rhs.lastPathComponent)
-    if filenameOrder != .orderedSame {
-        return filenameOrder == .orderedAscending
-    }
-    return lhs.standardizedFileURL.path.compare(
-        rhs.standardizedFileURL.path,
-        options: .literal
-    ) == .orderedAscending
-}
-
 public func parseHeader(_ headerText: String) -> [String: String] {
     try! parseHeader(headerText, cancellation: .none)
 }
@@ -670,8 +663,8 @@ func chooseDefaultChannel(_ channels: [SXMChannel], zControllerOn: Bool?) -> Str
     if zControllerOn == false, let freq {
         return freq
     }
-    if let height = findChannel(channels, keywords: ["z", "height", "topography"]) {
-        return height
+    if let topography = channels.first(where: { classifyChannel($0.name) == .topography })?.name {
+        return topography
     }
     if let freq {
         return freq
@@ -797,39 +790,72 @@ private func parseZControllerOn(_ value: String) -> Bool? {
     if lines.count >= 2 {
         let labels = splitDataLine(lines[0]).map { $0.lowercased() }
         let values = splitDataLine(lines[1]).map { $0.lowercased() }
-        for (idx, label) in labels.enumerated() where ["on/off", "on", "active"].contains(label) && idx < values.count {
-            let token = values[idx]
-            if ["1", "on", "true"].contains(token) { return true }
-            if ["0", "off", "false"].contains(token) { return false }
+        var hasStatusColumn = false
+        for (idx, label) in labels.enumerated()
+        where ["on/off", "on", "active"].contains(label) && idx < values.count {
+            hasStatusColumn = true
+            if let parsed = parseZControllerToken(values[idx]) {
+                return parsed
+            }
+        }
+        if hasStatusColumn {
+            return nil
         }
     }
 
-    let folded = value.lowercased()
-    if folded.contains("off") { return false }
-    if folded.contains("on") { return true }
-    for line in folded.split(whereSeparator: \.isNewline).map(String.init) {
-        if line.contains("controller status") || line.contains("status") {
-            if line.contains("off") { return false }
-            if line.contains("on") { return true }
+    for line in lines where isZControllerStatusLine(line) {
+        if let parsed = parseZControllerTokensInLine(line) {
+            return parsed
+        }
+    }
+
+    for line in lines {
+        if let parsed = parseZControllerTokensInLine(line) {
+            return parsed
         }
     }
     return nil
+}
+
+private func isZControllerStatusLine(_ line: String) -> Bool {
+    line.lowercased()
+        .split(whereSeparator: { !$0.isLetter })
+        .contains("status")
+}
+
+private func parseZControllerToken(_ token: String) -> Bool? {
+    switch token {
+    case "1", "on", "true": true
+    case "0", "off", "false": false
+    default: nil
+    }
+}
+
+private func parseZControllerTokensInLine(_ line: String) -> Bool? {
+    let candidateText: String
+    if let separatorIndex = line.firstIndex(where: { $0 == ":" || $0 == "=" }) {
+        let rhs = line[line.index(after: separatorIndex)...]
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        candidateText = rhs.isEmpty ? line : rhs
+    } else {
+        candidateText = line
+    }
+    let tokens = candidateText
+        .lowercased()
+        .split(whereSeparator: { !$0.isLetter && !$0.isNumber && $0 != "." && $0 != "-" && $0 != "+" })
+        .map { $0.trimmingCharacters(in: CharacterSet(charactersIn: ".")) }
+        .filter { !$0.isEmpty }
+    let states = tokens.compactMap(parseZControllerToken)
+    guard let first = states.first, states.allSatisfy({ $0 == first }) else {
+        return nil
+    }
+    return first
 }
 
 private func cleanSingleLine(_ value: String?) -> String? {
     guard let value else { return nil }
     let trimmed = value.trimmingCharacters(in: .whitespacesAndNewlines)
     return trimmed.isEmpty ? nil : trimmed.split(whereSeparator: \.isNewline).first.map(String.init)
-}
-
-private func findChannel(_ channels: [SXMChannel], keywords: [String]) -> String? {
-    for channel in channels {
-        let folded = channel.name.lowercased()
-        if keywords.contains(where: { folded.contains($0.lowercased()) || channel.name.contains($0) }) {
-            return channel.name
-        }
-    }
-    return nil
 }
 
 private func flipHorizontally(
