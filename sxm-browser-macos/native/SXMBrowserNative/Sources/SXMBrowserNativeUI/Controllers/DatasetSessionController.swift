@@ -118,6 +118,7 @@ public final class DatasetSessionController {
     @ObservationIgnored private var cachedVisibleFiles: VisibleFilesCache?
 
     @ObservationIgnored internal var associatedSpectraProvider: ((SXMMetadata) -> [SpectroscopyFile])?
+    @ObservationIgnored internal var associatedDATFilenamesProvider: ((SXMMetadata) -> [String])?
     @ObservationIgnored internal var associationRevisionProvider: (() -> UInt64)?
 
     public init() {}
@@ -209,24 +210,30 @@ public final class DatasetSessionController {
         }
 
         sortedFilesComputeCount += 1
-        let computed = currentFiles.sorted { lhs, rhs in
-            FileSortComparator.orderedBefore(
-                FileSortValue(
-                    identity: lhs.path.standardizedFileURL.path,
-                    filename: lhs.filename,
-                    modifiedTime: lhs.modifiedTime,
-                    recordedTime: lhs.recordedTime
-                ),
-                FileSortValue(
-                    identity: rhs.path.standardizedFileURL.path,
-                    filename: rhs.filename,
-                    modifiedTime: rhs.modifiedTime,
-                    recordedTime: rhs.recordedTime
-                ),
-                criterion: currentSortMode.sortCriterion,
-                ascending: currentSortAscending
+        let criterion = currentSortMode.sortCriterion
+        let ascending = currentSortAscending
+        // Decorate-sort-undecorate precomputes standardized paths once in O(N)
+        // so the sort comparator makes zero filesystem standardization calls.
+        let decorated: [(file: SXMMetadata, sortKey: FileSortValue)] = currentFiles.map { file in
+            (
+                file: file,
+                sortKey: FileSortValue(
+                    identity: file.path.standardizedFileURL.path,
+                    filename: file.filename,
+                    modifiedTime: file.modifiedTime,
+                    recordedTime: file.recordedTime
+                )
             )
         }
+        let computed = decorated.sorted { lhs, rhs in
+            FileSortComparator.orderedBefore(
+                lhs.sortKey,
+                rhs.sortKey,
+                criterion: criterion,
+                ascending: ascending
+            )
+        }
+        .map(\.file)
         cachedSortedFiles = SortedFilesCache(
             inventoryRevision: revision,
             sortMode: currentSortMode,
@@ -359,12 +366,18 @@ public final class DatasetSessionController {
         let projection = FilenameSearchProjection(
             query: query,
             candidates: candidates.map { file in
-                FilenameSearchCandidate(
+                let datFilenames: [String]
+                if let associatedDATFilenamesProvider {
+                    datFilenames = associatedDATFilenamesProvider(file)
+                } else if let associatedSpectraProvider {
+                    datFilenames = associatedSpectraProvider(file).map(\.filename)
+                } else {
+                    datFilenames = []
+                }
+                return FilenameSearchCandidate(
                     id: file.id,
                     sxmFilename: file.filename,
-                    associatedDATFilenames: (associatedSpectraProvider?(file) ?? []).map(
-                        \.filename
-                    )
+                    associatedDATFilenames: datFilenames
                 )
             }
         )

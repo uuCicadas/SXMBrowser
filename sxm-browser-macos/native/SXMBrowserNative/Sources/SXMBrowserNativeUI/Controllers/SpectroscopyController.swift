@@ -4,11 +4,92 @@ import Observation
 import SXMBrowserAppCore
 import SXMBrowserCore
 
+public struct SpectroscopyAssociationResult: Sendable {
+    public let groupsByFileID: [SXMMetadata.ID: [SpectroscopyGroup]]
+    public let parentIDBySpectrumID: [SpectroscopyFile.ID: SXMMetadata.ID]
+    public let unassociatedSpectrumIDs: Set<SpectroscopyFile.ID>
+    public let spectraByFileID: [SXMMetadata.ID: [SpectroscopyFile]]
+    public let associatedDATFilenamesByFileID: [SXMBrowserCore.SXMMetadata.ID: [String]]
+
+    public init(
+        groupsByFileID: [SXMMetadata.ID: [SpectroscopyGroup]],
+        parentIDBySpectrumID: [SpectroscopyFile.ID: SXMMetadata.ID],
+        unassociatedSpectrumIDs: Set<SpectroscopyFile.ID>,
+        spectraByFileID: [SXMMetadata.ID: [SpectroscopyFile]],
+        associatedDATFilenamesByFileID: [SXMBrowserCore.SXMMetadata.ID: [String]]
+    ) {
+        self.groupsByFileID = groupsByFileID
+        self.parentIDBySpectrumID = parentIDBySpectrumID
+        self.unassociatedSpectrumIDs = unassociatedSpectrumIDs
+        self.spectraByFileID = spectraByFileID
+        self.associatedDATFilenamesByFileID = associatedDATFilenamesByFileID
+    }
+}
+
 @Observable
 @MainActor
 public final class SpectroscopyController {
+    private struct BasenamePrefixMatcher: Sendable {
+        private let sxmByLowerBase: [Substring: (file: SXMMetadata, rawCount: Int)]
+        private let descendingLengths: [Int]
+        private let validFirstCharacters: Set<Character>
+        private let matchesEmptyBasename: Bool
+
+        init(sxmFiles: [SXMMetadata]) {
+            var map: [Substring: (file: SXMMetadata, rawCount: Int)] = Dictionary(
+                minimumCapacity: sxmFiles.count
+            )
+            var lengths: Set<Int> = []
+            var firstChars: Set<Character> = []
+            var hasEmpty = false
+
+            for file in sxmFiles {
+                let rawBase = file.path.deletingPathExtension().lastPathComponent
+                let lowerBase = rawBase.lowercased()
+                let key = lowerBase[...]
+                let rawCount = rawBase.count
+                if let existing = map[key] {
+                    if rawCount > existing.rawCount {
+                        map[key] = (file, rawCount)
+                    }
+                } else {
+                    map[key] = (file, rawCount)
+                    lengths.insert(lowerBase.count)
+                    if let first = lowerBase.first {
+                        firstChars.insert(first)
+                    } else {
+                        hasEmpty = true
+                    }
+                }
+            }
+
+            self.sxmByLowerBase = map
+            self.descendingLengths = lengths.sorted(by: >)
+            self.validFirstCharacters = firstChars
+            self.matchesEmptyBasename = hasEmpty
+        }
+
+        func match(spectrumBasenameLowercased spectrumBase: String) -> SXMMetadata? {
+            if !matchesEmptyBasename {
+                guard let first = spectrumBase.first,
+                      validFirstCharacters.contains(first) else {
+                    return nil
+                }
+            }
+            let spectrumCount = spectrumBase.count
+            for length in descendingLengths where length <= spectrumCount {
+                if let match = sxmByLowerBase[spectrumBase.prefix(length)] {
+                    return match.file
+                }
+            }
+            return nil
+        }
+    }
+
     public var spectrumGroupsByFileID: [SXMMetadata.ID: [SpectroscopyGroup]] = [:]
     public var spectrumParentIDBySpectrumID: [SpectroscopyFile.ID: SXMMetadata.ID] = [:]
+    public private(set) var spectraByFileID: [SXMMetadata.ID: [SpectroscopyFile]] = [:]
+    public private(set) var associatedDATFilenamesByFileID: [SXMBrowserCore.SXMMetadata.ID: [String]] = [:]
     public var hiddenSpectrumIDs: Set<SpectroscopyFile.ID> = [] {
         didSet {
             presentationRevision &+= 1
@@ -114,11 +195,22 @@ public final class SpectroscopyController {
             ?? ""
     }
 
+    public func spectra(for file: SXMMetadata) -> [SpectroscopyFile] {
+        spectraByFileID[file.id] ?? []
+    }
+
+    public func associatedDATFilenames(for file: SXMMetadata) -> [String] {
+        associatedDATFilenamesByFileID[file.id] ?? []
+    }
+
     public func spectra(
         for file: SXMMetadata,
         in spectra: [SpectroscopyFile]
     ) -> [SpectroscopyFile] {
-        spectra
+        if !spectraByFileID.isEmpty || spectrumParentIDBySpectrumID.isEmpty {
+            return spectraByFileID[file.id] ?? []
+        }
+        return spectra
             .filter { spectrumParentIDBySpectrumID[$0.id] == file.id }
             .sorted {
                 $0.filename.localizedStandardCompare($1.filename) == .orderedAscending
@@ -174,9 +266,164 @@ public final class SpectroscopyController {
         )
     }
 
+    public func applyAssociations(_ result: SpectroscopyAssociationResult) {
+        spectrumParentIDBySpectrumID = result.parentIDBySpectrumID
+        spectrumGroupsByFileID = result.groupsByFileID
+        unassociatedSpectrumIDs = result.unassociatedSpectrumIDs
+        spectraByFileID = result.spectraByFileID
+        associatedDATFilenamesByFileID = result.associatedDATFilenamesByFileID
+        bumpAssociationRevision()
+    }
+
+    /// Computes spectrum-to-SXM associations and compatible groups off the MainActor.
+    public nonisolated static func computeAssociations(
+        spectra: [SpectroscopyFile],
+        sxmFiles: [SXMMetadata],
+        manualAssociationProjection: ManualSpectrumAssociationProjection? = nil,
+        priority: TaskPriority? = .userInitiated
+    ) async throws -> SpectroscopyAssociationResult {
+        try await runDetachedCancellable(priority: priority) {
+            try computeAssociations(
+                spectra: spectra,
+                sxmFiles: sxmFiles,
+                manualAssociationProjection: manualAssociationProjection,
+                checkCancellation: true
+            )
+        }
+    }
+
+    /// Synchronous pure association computation suitable for both direct MainActor
+    /// callers and `runDetachedCancellable` worker closures.
+    public nonisolated static func computeAssociations(
+        spectra: [SpectroscopyFile],
+        sxmFiles: [SXMMetadata],
+        manualAssociationProjection: ManualSpectrumAssociationProjection? = nil,
+        checkCancellation: Bool = true
+    ) throws -> SpectroscopyAssociationResult {
+        if checkCancellation { try Task.checkCancellation() }
+        guard !sxmFiles.isEmpty else {
+            return SpectroscopyAssociationResult(
+                groupsByFileID: [:],
+                parentIDBySpectrumID: [:],
+                unassociatedSpectrumIDs: Set(spectra.map(\.id)),
+                spectraByFileID: [:],
+                associatedDATFilenamesByFileID: [:]
+            )
+        }
+
+        var sxmByID: [SXMMetadata.ID: SXMMetadata] = Dictionary(
+            minimumCapacity: sxmFiles.count
+        )
+        for file in sxmFiles where sxmByID[file.id] == nil {
+            sxmByID[file.id] = file
+        }
+
+        let sxmByTime = sxmFiles.sorted { lhs, rhs in
+            if lhs.modifiedTime == rhs.modifiedTime {
+                return lhs.filename.localizedStandardCompare(rhs.filename)
+                    == .orderedAscending
+            }
+            return lhs.modifiedTime < rhs.modifiedTime
+        }
+        if checkCancellation { try Task.checkCancellation() }
+
+        let prefixMatcher = BasenamePrefixMatcher(sxmFiles: sxmFiles)
+        let sortedSpectra = spectra.sorted { lhs, rhs in
+            lhs.filename.localizedStandardCompare(rhs.filename)
+                == .orderedAscending
+        }
+        if checkCancellation { try Task.checkCancellation() }
+
+        var buckets: [SXMMetadata.ID: [SpectroscopyFile]] = [:]
+        var datFilenamesByFileID: [SXMMetadata.ID: [String]] = [:]
+        var parents: [SpectroscopyFile.ID: SXMMetadata.ID] = Dictionary(
+            minimumCapacity: sortedSpectra.count
+        )
+        var unassociated: Set<SpectroscopyFile.ID> = []
+
+        for (index, spectrum) in sortedSpectra.enumerated() {
+            if checkCancellation && (index & 0xff) == 0 {
+                try Task.checkCancellation()
+            }
+            let resolution = manualAssociationProjection?
+                .resolution(forDATID: spectrum.id)
+                ?? .automaticAllowed
+            let parent: SXMMetadata?
+            switch resolution {
+            case .automaticAllowed:
+                let spectrumBase = spectrum.path
+                    .deletingPathExtension()
+                    .lastPathComponent
+                    .lowercased()
+                parent = prefixMatcher.match(
+                    spectrumBasenameLowercased: spectrumBase
+                ) ?? automaticParentByTime(
+                    for: spectrum.modifiedTime,
+                    in: sxmByTime
+                )
+            case .manual(let sxmID):
+                parent = sxmByID[sxmID]
+            case .missingManualTarget:
+                parent = nil
+            }
+            guard let parent else {
+                unassociated.insert(spectrum.id)
+                continue
+            }
+            parents[spectrum.id] = parent.id
+            buckets[parent.id, default: []].append(spectrum)
+            datFilenamesByFileID[parent.id, default: []].append(spectrum.filename)
+        }
+
+        var groupsByFileID: [SXMMetadata.ID: [SpectroscopyGroup]] = Dictionary(
+            minimumCapacity: buckets.count
+        )
+        for (index, file) in sxmFiles.enumerated() {
+            if checkCancellation && (index & 0xff) == 0 {
+                try Task.checkCancellation()
+            }
+            guard let fileSpectra = buckets[file.id] else { continue }
+            groupsByFileID[file.id] = SpectroscopyGroup.compatibleGroups(
+                sxm: file,
+                spectra: fileSpectra
+            )
+        }
+
+        return SpectroscopyAssociationResult(
+            groupsByFileID: groupsByFileID,
+            parentIDBySpectrumID: parents,
+            unassociatedSpectrumIDs: unassociated,
+            spectraByFileID: buckets,
+            associatedDATFilenamesByFileID: datFilenamesByFileID
+        )
+    }
+
+    /// Binary-searches `sxmByTime` (sorted ascending by `modifiedTime`) for the
+    /// latest scan at or before `modifiedTime`, falling back to the earliest scan
+    /// when every scan is newer than `modifiedTime`.
+    internal nonisolated static func automaticParentByTime(
+        for modifiedTime: Date,
+        in sxmByTime: [SXMMetadata]
+    ) -> SXMMetadata? {
+        guard !sxmByTime.isEmpty else { return nil }
+        var low = 0
+        var high = sxmByTime.count
+        while low < high {
+            let mid = low + (high - low) / 2
+            if sxmByTime[mid].modifiedTime <= modifiedTime {
+                low = mid + 1
+            } else {
+                high = mid
+            }
+        }
+        return low > 0 ? sxmByTime[low - 1] : sxmByTime[0]
+    }
+
     public func resetForNewFolder() {
         spectrumGroupsByFileID.removeAll()
         spectrumParentIDBySpectrumID.removeAll()
+        spectraByFileID.removeAll()
+        associatedDATFilenamesByFileID.removeAll()
         hiddenSpectrumIDs.removeAll()
         sidebarSelectedSpectrumIDs.removeAll()
         unassociatedSpectrumIDs.removeAll()
