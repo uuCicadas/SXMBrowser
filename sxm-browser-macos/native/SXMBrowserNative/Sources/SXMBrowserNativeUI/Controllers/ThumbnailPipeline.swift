@@ -57,7 +57,8 @@ public final class ThumbnailPipeline {
                     let matrix = try await renderCoordinator.matrix(
                         for: file,
                         key: MatrixKey(channel: channel, direction: direction),
-                        priority: .utility
+                        priority: .utility,
+                        cachePolicy: .ephemeral
                     )
                     if Task.isCancelled { return nil }
                     let options = RenderOptions(
