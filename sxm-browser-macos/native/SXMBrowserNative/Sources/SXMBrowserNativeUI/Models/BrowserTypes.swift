@@ -3,6 +3,51 @@ import Foundation
 import SXMBrowserAppCore
 import SXMBrowserCore
 
+public enum SelectionTrigger: Equatable, Sendable {
+    case pointer
+    case keyboard(isRepeat: Bool)
+    case programmatic
+}
+
+public struct MenuCommandState: Equatable, Sendable {
+    public var canOpenFolder = true
+    public var hasSelection = false
+    public var hasSelectedImage = false
+    public var canExportMetadata = false
+    public var canImportMetadata = false
+    public var canDeleteSelection = false
+    public var mode: BrowserMode = .grid
+    public var canStepBackward = false
+    public var canStepForward = false
+    public var canAdjustViewerTransform = false
+    public var canZoomViewerIn = false
+    public var canZoomViewerOut = false
+    public var showsGridSpectroscopyCards = true
+    public var hasSpectra = false
+    public var actualSidebarVisible = true
+    public var actualInspectorVisible = true
+    public var isScaleLockedAcrossFiles = false
+    public var isChannelLockedAcrossFiles = false
+
+    public init() {}
+}
+
+public struct ChannelDisplayPreference: Codable, Equatable, Sendable {
+    public var processing: ProcessingMode
+    public var invert: Bool
+    public var palette: PaletteName
+
+    public init(
+        processing: ProcessingMode,
+        invert: Bool,
+        palette: PaletteName
+    ) {
+        self.processing = processing
+        self.invert = invert
+        self.palette = palette
+    }
+}
+
 public enum BrowserMode: String, CaseIterable, Identifiable, Sendable {
     case grid
     case single
@@ -174,9 +219,13 @@ internal enum BrowserDefaults {
         "native.singleSpectroscopyDrawerHeight"
     static let expandedTagIDsByDataset =
         "native.expandedTagIDsByDataset"
+    static let lastSelectedRelativePathByDataset =
+        "native.lastSelectedRelativePathByDataset"
+    static let channelDisplayPreferencesByDataset =
+        "native.channelDisplayPreferencesByDataset"
 
-    static func loadSortMode() -> SortMode {
-        if let raw = UserDefaults.standard.string(forKey: sortMode),
+    static func loadSortMode(from defaults: UserDefaults = .standard) -> SortMode {
+        if let raw = defaults.string(forKey: sortMode),
            let mode = SortMode(rawValue: raw) {
             return mode
         }
@@ -212,18 +261,23 @@ internal enum BrowserDefaults {
         return min(range.upperBound, max(range.lowerBound, value))
     }
 
-    static func loadBool(_ key: String, fallback: Bool) -> Bool {
-        guard UserDefaults.standard.object(forKey: key) != nil else {
+    static func loadBool(
+        _ key: String,
+        fallback: Bool,
+        from defaults: UserDefaults = .standard
+    ) -> Bool {
+        guard defaults.object(forKey: key) != nil else {
             return fallback
         }
-        return UserDefaults.standard.bool(forKey: key)
+        return defaults.bool(forKey: key)
     }
 
     static func loadPalette(
         _ key: String,
-        fallback: PaletteName
+        fallback: PaletteName,
+        from defaults: UserDefaults = .standard
     ) -> PaletteName {
-        guard let raw = UserDefaults.standard.string(forKey: key),
+        guard let raw = defaults.string(forKey: key),
               let palette = PaletteName(rawValue: raw) else {
             return fallback
         }
@@ -233,12 +287,47 @@ internal enum BrowserDefaults {
     static func loadInt(
         _ key: String,
         fallback: Int,
-        range: ClosedRange<Int>
+        range: ClosedRange<Int>,
+        from defaults: UserDefaults = .standard
     ) -> Int {
-        guard UserDefaults.standard.object(forKey: key) != nil else {
+        guard defaults.object(forKey: key) != nil else {
             return fallback
         }
-        let value = UserDefaults.standard.integer(forKey: key)
+        let value = defaults.integer(forKey: key)
         return min(range.upperBound, max(range.lowerBound, value))
+    }
+}
+
+/// Thread-safe registry of active cancellable `Task` handles so controllers
+/// can cancel in-flight background work both explicitly and from `nonisolated deinit`.
+internal final class TrackedTaskBag: @unchecked Sendable {
+    private let lock = NSLock()
+    private var tasksByKey: [String: Task<Void, Never>] = [:]
+
+    func set(_ task: Task<Void, Never>?, forKey key: String) {
+        lock.lock()
+        let previous = tasksByKey.removeValue(forKey: key)
+        if let task {
+            tasksByKey[key] = task
+        }
+        lock.unlock()
+        previous?.cancel()
+    }
+
+    func cancel(forKey key: String) {
+        lock.lock()
+        let previous = tasksByKey.removeValue(forKey: key)
+        lock.unlock()
+        previous?.cancel()
+    }
+
+    func cancelAll() {
+        lock.lock()
+        let all = Array(tasksByKey.values)
+        tasksByKey.removeAll()
+        lock.unlock()
+        for task in all {
+            task.cancel()
+        }
     }
 }

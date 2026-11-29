@@ -79,26 +79,37 @@ private struct SingleImageCanvas: View {
                 case .renderReady:
                     if let frame = model.renderedFrame,
                        frame.request.fileID == model.selectedID,
-                       let file = model.files.first(where: {
-                           $0.id == frame.request.fileID
-                       }) {
+                       let file = model.selectionController.file(for: frame.request.fileID) {
                         readyCanvas(
                             frame: frame,
                             file: file,
                             availableSize: proxy.size
                         )
+                    } else if let placeholder = model.viewer.transitionPlaceholderImage,
+                              let file = model.selectedFile {
+                        placeholderCanvas(
+                            image: placeholder,
+                            file: file,
+                            availableSize: proxy.size
+                        )
+                    } else if model.viewer.showsDelayedLoadingIndicator {
+                        renderingLoadingStateView
                     } else {
-                        ProgressView()
+                        Color.clear
                     }
                 case .renderLoading:
-                    BrowserStateView(
-                        icon: "photo",
-                        title: "Rendering Image",
-                        message:
-                            "Preparing the selected channel "
-                            + "and statistics.",
-                        showsProgress: true
-                    )
+                    if let placeholder = model.viewer.transitionPlaceholderImage,
+                       let file = model.selectedFile {
+                        placeholderCanvas(
+                            image: placeholder,
+                            file: file,
+                            availableSize: proxy.size
+                        )
+                    } else if model.viewer.showsDelayedLoadingIndicator {
+                        renderingLoadingStateView
+                    } else {
+                        Color.clear
+                    }
                 case .renderFailed(_, let message):
                     BrowserStateView(
                         icon: "exclamationmark.octagon",
@@ -126,6 +137,70 @@ private struct SingleImageCanvas: View {
                 clearGesturePreview()
             }
         }
+    }
+
+    @ViewBuilder
+    private var renderingLoadingStateView: some View {
+        BrowserStateView(
+            icon: "photo",
+            title: "Rendering Image",
+            message:
+                "Preparing the selected channel "
+                + "and statistics.",
+            showsProgress: true
+        )
+    }
+
+    @ViewBuilder
+    private func placeholderCanvas(
+        image: NSImage,
+        file: SXMMetadata,
+        availableSize: CGSize
+    ) -> some View {
+        let viewportSize = CGSize(
+            width: max(1, availableSize.width - 36),
+            height: max(1, availableSize.height - 36)
+        )
+        ZStack {
+            LayerImageView(
+                image: image,
+                scaling: .aspectFit,
+                filter: .linear
+            )
+            .frame(
+                width: viewportSize.width,
+                height: viewportSize.height
+            )
+            .opacity(model.viewer.transitionPlaceholderIsPriorFrame ? 0.72 : 1.0)
+
+            if model.viewer.showsDelayedLoadingIndicator {
+                VStack {
+                    Spacer()
+                    HStack(spacing: 6) {
+                        ProgressView()
+                            .controlSize(.small)
+                        Text("Rendering…")
+                            .font(.caption.weight(.medium))
+                            .foregroundStyle(.secondary)
+                    }
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 6)
+                    .background(.regularMaterial, in: Capsule())
+                    .overlay(
+                        Capsule()
+                            .stroke(AppTheme.hairlineBorder(for: colorScheme), lineWidth: 0.8)
+                    )
+                    .padding(.bottom, 12)
+                }
+                .allowsHitTesting(false)
+            }
+        }
+        .frame(
+            width: viewportSize.width,
+            height: viewportSize.height
+        )
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel("Image viewer loading \(file.filename)")
     }
 
     @ViewBuilder

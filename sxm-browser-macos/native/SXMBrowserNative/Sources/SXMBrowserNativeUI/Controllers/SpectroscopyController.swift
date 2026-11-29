@@ -1,3 +1,4 @@
+import AppKit
 import CoreGraphics
 import Foundation
 import Observation
@@ -29,6 +30,25 @@ public struct SpectroscopyAssociationResult: Sendable {
 @Observable
 @MainActor
 public final class SpectroscopyController {
+    public static let maxDragPayloads = 16
+
+    internal struct ResolvedPlotContext {
+        let group: SpectroscopyGroup
+        let visibleSpectra: [SpectroscopyFile]
+        let xColumn: String
+        let yColumn: String
+        let curveErrors: [SpectroscopyFile.ID: String]
+        let loadTaskID: String?
+        let errorMessages: [String]
+    }
+
+    private struct VisibleDisplayItemsCache {
+        let visibleFilesVersion: UInt64
+        let showsCards: Bool
+        let presentationRevision: UInt64?
+        let items: [GridDisplayItem]
+    }
+
     private struct BasenamePrefixMatcher: Sendable {
         private let sxmByLowerBase: [Substring: (file: SXMMetadata, rawCount: Int)]
         private let descendingLengths: [Int]
@@ -86,7 +106,11 @@ public final class SpectroscopyController {
         }
     }
 
-    public var spectrumGroupsByFileID: [SXMMetadata.ID: [SpectroscopyGroup]] = [:]
+    public var spectrumGroupsByFileID: [SXMMetadata.ID: [SpectroscopyGroup]] = [:] {
+        didSet {
+            presentationRevision &+= 1
+        }
+    }
     public var spectrumParentIDBySpectrumID: [SpectroscopyFile.ID: SXMMetadata.ID] = [:]
     public private(set) var spectraByFileID: [SXMMetadata.ID: [SpectroscopyFile]] = [:]
     public private(set) var associatedDATFilenamesByFileID: [SXMBrowserCore.SXMMetadata.ID: [String]] = [:]
@@ -106,6 +130,7 @@ public final class SpectroscopyController {
                 showsGridSpectroscopyCards,
                 forKey: BrowserDefaults.showsGridSpectroscopyCards
             )
+            onMenuStateInvalidated?()
         }
     }
     public var singleSpectroscopyState = SingleSpectroscopyState(
@@ -133,8 +158,17 @@ public final class SpectroscopyController {
 
     @ObservationIgnored internal var manualAssociationProjection: ManualSpectrumAssociationProjection?
     @ObservationIgnored internal var spectrumDragPayloads: [String: [SpectroscopyFile.ID]] = [:]
+    @ObservationIgnored private var spectrumDragOrder: [String] = []
+    @ObservationIgnored private var cachedVisibleDisplayItems: VisibleDisplayItemsCache?
+
+    @ObservationIgnored internal weak var dataset: DatasetSessionController?
+    @ObservationIgnored internal weak var selection: SelectionController?
+    @ObservationIgnored internal weak var curvePipeline: SpectroscopyCurvePipeline?
+    @ObservationIgnored internal var onMenuStateInvalidated: (() -> Void)?
 
     public init() {}
+
+    // MARK: - Queries & Projections
 
     public var presentedSpectrumAxisRestoreIssues: [SpectrumAxisPreferenceRestoreIssue] {
         spectrumAxisRestoreIssues.filter { issue in
@@ -167,6 +201,40 @@ public final class SpectroscopyController {
             }
     }
 
+    public func visibleDisplayItems(
+        for visibleFiles: [SXMMetadata],
+        version: UInt64
+    ) -> [GridDisplayItem] {
+        let showsCards = showsGridSpectroscopyCards
+        let currentPresentationRevision: UInt64? = showsCards ? presentationRevision : nil
+
+        if let cached = cachedVisibleDisplayItems,
+           cached.visibleFilesVersion == version,
+           cached.showsCards == showsCards,
+           cached.presentationRevision == currentPresentationRevision {
+            return cached.items
+        }
+
+        let items: [GridDisplayItem] = visibleFiles.flatMap { file -> [GridDisplayItem] in
+            var row: [GridDisplayItem] = [.sxm(file)]
+            if showsCards {
+                row.append(
+                    contentsOf: presentedSpectrumGroups(for: file)
+                        .filter(\.shouldShowGridCard)
+                        .map(GridDisplayItem.spectroscopy)
+                )
+            }
+            return row
+        }
+        cachedVisibleDisplayItems = VisibleDisplayItemsCache(
+            visibleFilesVersion: version,
+            showsCards: showsCards,
+            presentationRevision: currentPresentationRevision,
+            items: items
+        )
+        return items
+    }
+
     public func spectrumGroups(for file: SXMMetadata) -> [SpectroscopyGroup] {
         spectrumGroupsByFileID[file.id] ?? []
     }
@@ -196,7 +264,11 @@ public final class SpectroscopyController {
     }
 
     public func spectra(for file: SXMMetadata) -> [SpectroscopyFile] {
-        spectraByFileID[file.id] ?? []
+        if !spectraByFileID.isEmpty || spectrumParentIDBySpectrumID.isEmpty {
+            return spectraByFileID[file.id] ?? []
+        }
+        guard let dataset else { return [] }
+        return spectra(for: file, in: dataset.spectra)
     }
 
     public func associatedDATFilenames(for file: SXMMetadata) -> [String] {
@@ -217,25 +289,26 @@ public final class SpectroscopyController {
             }
     }
 
+    public func spectraForMarkers(on file: SXMMetadata) -> [SpectroscopyFile] {
+        SpectroscopyPresentationProjection(
+            groups: spectrumGroups(for: file),
+            hiddenSpectrumIDs: hiddenSpectrumIDs
+        ).markerSpectra
+    }
+
     public func spectraForMarkers(
         on file: SXMMetadata,
         in spectra: [SpectroscopyFile]
     ) -> [SpectroscopyFile] {
-        self.spectra(for: file, in: spectra).filter(isSpectrumVisible)
+        let grouped = spectraForMarkers(on: file)
+        if !grouped.isEmpty || !spectrumGroups(for: file).isEmpty {
+            return grouped
+        }
+        return self.spectra(for: file, in: spectra).filter(isSpectrumVisible)
     }
 
     public func isSpectrumVisible(_ spectrum: SpectroscopyFile) -> Bool {
         !hiddenSpectrumIDs.contains(spectrum.id)
-    }
-
-    public func dragToken(for spectrum: SpectroscopyFile) -> String {
-        if !sidebarSelectedSpectrumIDs.contains(spectrum.id) {
-            sidebarSelectedSpectrumIDs = [spectrum.id]
-        }
-        let ids = Array(sidebarSelectedSpectrumIDs)
-        let token = UUID().uuidString
-        spectrumDragPayloads[token] = ids
-        return token
     }
 
     public func normalizedMarkerPosition(
@@ -266,6 +339,566 @@ public final class SpectroscopyController {
         )
     }
 
+    // MARK: - Curve Hydration & Drawer State
+
+    public func toggleGridSpectroscopyCards() {
+        setGridSpectroscopyCardsVisible(!showsGridSpectroscopyCards)
+    }
+
+    public func setGridSpectroscopyCardsVisible(_ value: Bool) {
+        guard showsGridSpectroscopyCards != value else { return }
+        showsGridSpectroscopyCards = value
+        dataset?.status = showsGridSpectroscopyCards
+            ? "Spectrum cards visible in Grid."
+            : "Spectrum cards hidden in Grid."
+    }
+
+    public func setSingleSpectroscopyDrawerExpanded(_ value: Bool) {
+        singleSpectroscopyState.setExpanded(value)
+        UserDefaults.standard.set(
+            singleSpectroscopyState.isExpanded,
+            forKey: BrowserDefaults.singleSpectroscopyDrawerExpanded
+        )
+    }
+
+    public func setSingleSpectroscopyDrawerHeight(_ value: CGFloat) {
+        singleSpectroscopyState.setHeight(Double(value))
+        UserDefaults.standard.set(
+            singleSpectroscopyState.height,
+            forKey: BrowserDefaults.singleSpectroscopyDrawerHeight
+        )
+    }
+
+    public func activateSingleSpectroscopyGroup(_ id: String?) {
+        singleSpectroscopyState.activateGroup(id)
+        reconcileSingleSpectroscopyState()
+    }
+
+    public func focusSingleSpectrum(_ spectrum: SpectroscopyFile) {
+        guard let parentID = spectrumParentIDBySpectrumID[spectrum.id],
+              let parent = selection?.file(for: parentID) else {
+            return
+        }
+        if selection?.selectedID != parentID {
+            selection?.select(parent, trigger: .programmatic)
+        }
+        guard selection?.selectedID == parentID else {
+            reconcileSingleSpectroscopyState()
+            return
+        }
+
+        let groups = presentedSpectrumGroups(for: parent)
+        guard let plan = SpectrumFocusPlan.resolve(
+            spectrumID: spectrum.id,
+            groups: groups
+        ) else {
+            reconcileSingleSpectroscopyState()
+            return
+        }
+        singleSpectroscopyState.activateGroup(plan.groupID)
+        singleSpectroscopyState.focusSpectrum(plan.spectrumID)
+        singleSpectroscopyState.reconcile(with: groups)
+    }
+
+    public func ensureCurvesLoaded(for group: SpectroscopyGroup) async {
+        guard let curvePipeline else { return }
+        let visibleSpectra = group.spectra.filter { isSpectrumVisible($0) }
+        let targets = visibleSpectra.isEmpty ? group.spectra : visibleSpectra
+        await curvePipeline.loadCurves(for: targets)
+    }
+
+    public func resolvedSpectroscopyGroup(
+        _ group: SpectroscopyGroup
+    ) -> SpectroscopyGroup {
+        curvePipeline?.resolveGroup(group) ?? group
+    }
+
+    internal func resolvedPlotContext(
+        for presentation: PresentedSpectroscopyGroup
+    ) -> ResolvedPlotContext {
+        let resolvedGroup = resolvedSpectroscopyGroup(presentation.group)
+        let visibleSpectra = resolvedVisibleSpectra(
+            in: resolvedGroup,
+            presentation: presentation
+        )
+        let curveErrors = curveErrorMessages(for: visibleSpectra)
+        let needsCurveLoad = visibleSpectra.contains {
+            !$0.curve.isDataLoaded && curveErrors[$0.id] == nil
+        }
+        let generation = curvePipeline?.invalidationGeneration ?? 0
+        let loadTaskID: String? = needsCurveLoad
+            ? "\(presentation.renderID)|\(generation)"
+            : nil
+        let errorMessages = visibleSpectra.compactMap { spectrum -> String? in
+            guard !spectrum.curve.isDataLoaded else { return nil }
+            return curveErrors[spectrum.id]
+        }
+        return ResolvedPlotContext(
+            group: resolvedGroup,
+            visibleSpectra: visibleSpectra,
+            xColumn: spectrumXAxis(for: resolvedGroup),
+            yColumn: spectrumYAxis(for: resolvedGroup),
+            curveErrors: curveErrors,
+            loadTaskID: loadTaskID,
+            errorMessages: errorMessages
+        )
+    }
+
+    internal func resolvedVisibleSpectra(
+        in resolvedGroup: SpectroscopyGroup,
+        presentation: PresentedSpectroscopyGroup
+    ) -> [SpectroscopyFile] {
+        let visibleIDs = Set(presentation.visibleSpectra.map(\.id))
+        return resolvedGroup.spectra.filter { visibleIDs.contains($0.id) }
+    }
+
+    internal func curveErrorMessage(for spectrum: SpectroscopyFile) -> String? {
+        guard !spectrum.curve.isDataLoaded else { return nil }
+        return curvePipeline?.errorMessage(for: spectrum)
+    }
+
+    internal func curveErrorMessages(
+        for spectra: [SpectroscopyFile]
+    ) -> [SpectroscopyFile.ID: String] {
+        guard let curvePipeline else { return [:] }
+        var errors: [SpectroscopyFile.ID: String] = [:]
+        for spectrum in spectra where !spectrum.curve.isDataLoaded {
+            if let message = curvePipeline.errorMessage(for: spectrum) {
+                errors[spectrum.id] = message
+            }
+        }
+        return errors
+    }
+
+    // MARK: - Axis Preferences, Visibility & Row Selection
+
+    public func setSpectrumXAxis(_ column: String, for group: SpectroscopyGroup) {
+        setSpectrumAxis(.x, to: column, for: group)
+    }
+
+    public func setSpectrumYAxis(_ column: String, for group: SpectroscopyGroup) {
+        setSpectrumAxis(.y, to: column, for: group)
+    }
+
+    internal func setSpectrumAxis(
+        _ axis: SpectrumAxis,
+        to column: String,
+        for group: SpectroscopyGroup
+    ) {
+        guard let dataset else { return }
+        guard let session = dataset.activeDatasetSession else {
+            dataset.reportValidationRejection(
+                title: "Axis preferences unavailable",
+                message: DatasetSessionController.metadataUnavailableForSpectrumAxesMessage,
+                severity: .warning
+            )
+            return
+        }
+        guard !dataset.isLoading else {
+            dataset.reportValidationRejection(
+                title: "Folder scan in progress",
+                message: "Wait for the folder scan to finish.",
+                severity: .warning
+            )
+            return
+        }
+        guard !dataset.isMetadataBusy else {
+            dataset.reportValidationRejection(
+                title: "Metadata operation in progress",
+                message: "Wait for the current metadata operation to finish.",
+                severity: .warning
+            )
+            return
+        }
+        guard let currentGroup = spectrumGroupsByFileID.values
+            .flatMap({ $0 })
+            .first(where: { $0.id == group.id }) else {
+            dataset.reportValidationRejection(
+                title: "Spectroscopy group unavailable",
+                message: "The spectroscopy group is no longer available.",
+                severity: .warning
+            )
+            return
+        }
+
+        let currentSelection = AxisSelection(
+            xColumn: spectrumXAxis(for: currentGroup),
+            yColumn: spectrumYAxis(for: currentGroup)
+        )
+        let currentColumn = axis == .x
+            ? currentSelection.xColumn
+            : currentSelection.yColumn
+        guard column != currentColumn else { return }
+
+        let plan: SpectrumAxisPreferenceUpdatePlan
+        do {
+            plan = try SpectrumAxisPreferenceUpdatePlan(
+                group: SpectrumAxisRuntimeGroup(currentGroup),
+                changing: axis,
+                to: column,
+                currentSelection: currentSelection,
+                pathIndex: session.pathIndex
+            )
+        } catch {
+            dataset.reportValidationRejection(
+                title: "Spectrum axes could not be updated",
+                message: error.localizedDescription,
+                severity: .warning
+            )
+            return
+        }
+
+        let updatedAt = Date()
+        let successMessage =
+            "Using \(plan.selection.xColumn) vs "
+            + "\(plan.selection.yColumn) for \(currentGroup.title)."
+        dataset.performMetadataMutation(
+            unavailableMessage: DatasetSessionController.metadataUnavailableForSpectrumAxesMessage,
+            successMessage: successMessage,
+            failurePrefix: "Spectrum axes could not be updated",
+            mutation: { record in
+                let updated = try plan.applying(
+                    to: record.spectrumAxisPreferences
+                )
+                try record.replaceSpectrumAxisPreferences(
+                    with: updated,
+                    updatedAt: updatedAt
+                )
+            },
+            onVerified: { [weak self] _ in
+                self?.restoreSpectrumAxisPreferences()
+            }
+        )
+    }
+
+    public func setSpectrum(_ spectrum: SpectroscopyFile, visible: Bool) {
+        guard let dataset else { return }
+        guard let session = dataset.activeDatasetSession else {
+            dataset.reportValidationRejection(
+                title: "Visibility metadata unavailable",
+                message: DatasetSessionController.metadataUnavailableForSpectrumVisibilityMessage,
+                severity: .warning
+            )
+            return
+        }
+        guard !dataset.isLoading else {
+            dataset.reportValidationRejection(
+                title: "Folder scan in progress",
+                message: "Wait for the folder scan to finish.",
+                severity: .warning
+            )
+            return
+        }
+        guard !dataset.isMetadataBusy else {
+            dataset.reportValidationRejection(
+                title: "Metadata operation in progress",
+                message: "Wait for the current metadata operation to finish.",
+                severity: .warning
+            )
+            return
+        }
+        guard dataset.spectra.contains(where: { $0.id == spectrum.id }) else {
+            dataset.reportValidationRejection(
+                title: "Spectrum unavailable",
+                message: "The spectrum is no longer available.",
+                severity: .warning
+            )
+            return
+        }
+        guard visible != isSpectrumVisible(spectrum) else { return }
+
+        let plan: HiddenSpectrumUpdatePlan
+        do {
+            plan = try HiddenSpectrumUpdatePlan(
+                datID: spectrum.id,
+                visible: visible,
+                pathIndex: session.pathIndex
+            )
+        } catch {
+            dataset.reportValidationRejection(
+                title: "Spectrum visibility could not be updated",
+                message: error.localizedDescription,
+                severity: .warning
+            )
+            return
+        }
+
+        let updatedAt = Date()
+        dataset.performMetadataMutation(
+            unavailableMessage: DatasetSessionController.metadataUnavailableForSpectrumVisibilityMessage,
+            successMessage: visible
+                ? "Showing \(spectrum.filename)."
+                : "Hidden \(spectrum.filename).",
+            failurePrefix: "Spectrum visibility could not be updated",
+            mutation: { record in
+                let updated = try plan.applying(
+                    to: record.hiddenDATPaths
+                )
+                try record.replaceHiddenDATPaths(
+                    with: updated,
+                    updatedAt: updatedAt
+                )
+            },
+            onVerified: { [weak self] _ in
+                guard let self else { return }
+                restoreHiddenSpectrumVisibility()
+                reconcileSingleSpectroscopyState()
+            }
+        )
+    }
+
+    public func selectSpectrumRow(
+        _ spectrum: SpectroscopyFile,
+        modifiers: NSEvent.ModifierFlags,
+        tagContext: UUID? = nil
+    ) {
+        let relevantModifiers = modifiers.intersection([.command, .shift])
+        let rowModifier: SpectrumRowModifier
+        if relevantModifiers.contains(.command) {
+            rowModifier = .command
+        } else if relevantModifiers.contains(.shift) {
+            rowModifier = .shift
+        } else {
+            rowModifier = .plain
+        }
+        let interaction = SpectrumRowInteractionPlan(
+            existingAssociationIDs: sidebarSelectedSpectrumIDs,
+            clickedID: spectrum.id,
+            modifier: rowModifier,
+            clickedIsVisible: isSpectrumVisible(spectrum)
+        )
+        sidebarSelectedSpectrumIDs = interaction.associationIDs
+
+        if let parentID = spectrumParentIDBySpectrumID[spectrum.id],
+           let parent = selection?.file(for: parentID) {
+            if selection?.selectedID != parent.id {
+                selection?.select(parent, tagContext: tagContext, trigger: .pointer)
+            }
+        }
+        if interaction.shouldFocusClickedSpectrum {
+            focusSingleSpectrum(spectrum)
+        }
+    }
+
+    // MARK: - Drag Payloads (S-11 Bounded FIFO) & Manual Associations (D10)
+
+    public func dragToken(for spectrum: SpectroscopyFile) -> String {
+        if !sidebarSelectedSpectrumIDs.contains(spectrum.id) {
+            sidebarSelectedSpectrumIDs = [spectrum.id]
+        }
+        let ids = Array(sidebarSelectedSpectrumIDs)
+        let token = UUID().uuidString
+        spectrumDragPayloads[token] = ids
+        spectrumDragOrder.append(token)
+        while spectrumDragOrder.count > Self.maxDragPayloads {
+            let evicted = spectrumDragOrder.removeFirst()
+            spectrumDragPayloads.removeValue(forKey: evicted)
+        }
+        return token
+    }
+
+    public func clearDragPayload(forToken token: String) {
+        spectrumDragPayloads.removeValue(forKey: token)
+        spectrumDragOrder.removeAll { $0 == token }
+    }
+
+    public func clearAllDragPayloads() {
+        spectrumDragPayloads.removeAll()
+        spectrumDragOrder.removeAll()
+    }
+
+    public func associateSpectra(
+        fromDragToken token: String,
+        to file: SXMMetadata,
+        tagContext: UUID? = nil
+    ) -> Bool {
+        defer {
+            clearDragPayload(forToken: token)
+        }
+        guard let ids = spectrumDragPayloads[token], !ids.isEmpty else {
+            dataset?.reportValidationRejection(
+                title: "Drag selection expired",
+                message: "Drag the spectrum again to associate it.",
+                severity: .information
+            )
+            return false
+        }
+        guard let dataset else { return false }
+        guard let session = dataset.activeDatasetSession else {
+            dataset.reportValidationRejection(
+                title: "Association metadata unavailable",
+                message: DatasetSessionController.metadataUnavailableForSpectrumChangesMessage,
+                severity: .warning
+            )
+            return false
+        }
+        guard !dataset.isMetadataBusy else {
+            dataset.reportValidationRejection(
+                title: "Metadata operation in progress",
+                message: "Wait for the current metadata operation to finish.",
+                severity: .warning
+            )
+            return false
+        }
+        let currentSpectrumIDs = Set(dataset.spectra.map(\.id))
+        guard currentSpectrumIDs.isSuperset(of: ids),
+              selection?.file(for: file.id) != nil else {
+            dataset.reportValidationRejection(
+                title: "Selection unavailable",
+                message: "The association selection is no longer available.",
+                severity: .warning
+            )
+            return false
+        }
+
+        let plan: ManualAssociationUpdatePlan
+        do {
+            plan = try ManualAssociationUpdatePlan(
+                datIDs: ids,
+                targetSXMID: file.id,
+                pathIndex: session.pathIndex
+            )
+        } catch {
+            dataset.reportValidationRejection(
+                title: "Spectra could not be associated",
+                message: error.localizedDescription,
+                severity: .warning
+            )
+            return false
+        }
+
+        let updatedAt = Date()
+        let successMessage =
+            "Associated \(ids.count) spectrum file"
+            + (ids.count == 1 ? "" : "s")
+            + " with \(file.filename)."
+        dataset.performMetadataMutation(
+            unavailableMessage: DatasetSessionController.metadataUnavailableForSpectrumChangesMessage,
+            successMessage: successMessage,
+            failurePrefix: "Spectra could not be associated",
+            mutation: { record in
+                let updated = try plan.applying(
+                    to: record.manualAssociations
+                )
+                try record.replaceManualAssociations(
+                    with: updated,
+                    updatedAt: updatedAt
+                )
+            },
+            onVerified: { [weak self] _ in
+                guard let self else { return }
+                restoreManualSpectrumAssociations()
+                rebuildSpectrumGroups()
+                dataset.activateTagContextIfNeeded(tagContext)
+                sidebarSelectedSpectrumIDs = Set(ids)
+                selection?.updateSelection(trigger: .programmatic) { state, visibleIDs in
+                    state.selectOnly(file.id, in: visibleIDs)
+                }
+            }
+        )
+        return true
+    }
+
+    public func manualAssociationResolution(
+        for spectrum: SpectroscopyFile
+    ) -> ManualSpectrumAssociationResolution {
+        manualAssociationProjection?.resolution(forDATID: spectrum.id) ?? .automaticAllowed
+    }
+
+    public func resetManualSpectrumAssociation(for spectrum: SpectroscopyFile) {
+        resetManualSpectrumAssociations(for: [spectrum])
+    }
+
+    public func resetManualSpectrumAssociations(for targets: [SpectroscopyFile]) {
+        guard !targets.isEmpty else {
+            dataset?.reportValidationRejection(
+                title: "No spectra selected",
+                message: "Select one or more spectra to reset manual associations.",
+                severity: .information
+            )
+            return
+        }
+        guard let dataset else { return }
+        guard let session = dataset.activeDatasetSession else {
+            dataset.reportValidationRejection(
+                title: "Association metadata unavailable",
+                message: DatasetSessionController.metadataUnavailableForSpectrumChangesMessage,
+                severity: .warning
+            )
+            return
+        }
+        guard !dataset.isLoading else {
+            dataset.reportValidationRejection(
+                title: "Folder scan in progress",
+                message: "Wait for the folder scan to finish.",
+                severity: .warning
+            )
+            return
+        }
+        guard !dataset.isMetadataBusy else {
+            dataset.reportValidationRejection(
+                title: "Metadata operation in progress",
+                message: "Wait for the current metadata operation to finish.",
+                severity: .warning
+            )
+            return
+        }
+
+        var datPaths: Set<DatasetRelativePath> = []
+        for spectrum in targets {
+            guard let path = session.pathIndex.datPath(for: spectrum.id) else {
+                dataset.reportValidationRejection(
+                    title: "Spectrum not indexed",
+                    message: "“\(spectrum.filename)” is not in the active dataset.",
+                    severity: .warning
+                )
+                return
+            }
+            datPaths.insert(path)
+        }
+
+        let existingMatches = session.verifiedRecord.manualAssociations.filter {
+            datPaths.contains($0.datPath)
+        }
+        guard !existingMatches.isEmpty else {
+            dataset.reportValidationRejection(
+                title: "Already automatic",
+                message: "Selected spectra already use automatic association.",
+                severity: .information
+            )
+            return
+        }
+
+        let removedCount = existingMatches.count
+        let updatedAt = Date()
+        let pathsToRemove = datPaths
+        let successMessage =
+            "Restored automatic association for \(removedCount) spectrum file"
+            + (removedCount == 1 ? "" : "s")
+            + "."
+        dataset.performMetadataMutation(
+            unavailableMessage: DatasetSessionController.metadataUnavailableForSpectrumChangesMessage,
+            successMessage: successMessage,
+            failurePrefix: "Manual spectrum association could not be reset",
+            mutation: { record in
+                let remaining = record.manualAssociations.filter {
+                    !pathsToRemove.contains($0.datPath)
+                }
+                try record.replaceManualAssociations(
+                    with: remaining,
+                    updatedAt: updatedAt
+                )
+            },
+            onVerified: { [weak self] _ in
+                guard let self else { return }
+                restoreManualSpectrumAssociations()
+                rebuildSpectrumGroups()
+            }
+        )
+    }
+
+    // MARK: - Association & Preference Restoration
+
     public func applyAssociations(_ result: SpectroscopyAssociationResult) {
         spectrumParentIDBySpectrumID = result.parentIDBySpectrumID
         spectrumGroupsByFileID = result.groupsByFileID
@@ -274,6 +907,88 @@ public final class SpectroscopyController {
         associatedDATFilenamesByFileID = result.associatedDATFilenamesByFileID
         bumpAssociationRevision()
     }
+
+    internal func applySpectrumAssociations(_ result: SpectroscopyAssociationResult) {
+        if let dataset, dataset.associatedDATFilenamesProvider == nil {
+            dataset.associatedDATFilenamesProvider = { [weak self] file in
+                self?.associatedDATFilenamesByFileID[file.id] ?? []
+            }
+        }
+        applyAssociations(result)
+        restoreSpectrumAxisPreferences()
+        reconcileSingleSpectroscopyState()
+    }
+
+    internal func restoreManualSpectrumAssociations() {
+        guard let dataset,
+              let session = dataset.activeDatasetSession else {
+            manualAssociationProjection = nil
+            return
+        }
+        manualAssociationProjection = ManualSpectrumAssociationProjection(
+            associations: session.verifiedRecord.manualAssociations,
+            pathIndex: session.pathIndex,
+            availableSXMIDs: Set(dataset.files.map(\.id))
+        )
+    }
+
+    internal func restoreHiddenSpectrumVisibility() {
+        guard let session = dataset?.activeDatasetSession else {
+            hiddenSpectrumIDs = []
+            return
+        }
+        let projection = HiddenSpectrumProjection(
+            hiddenDATPaths: session.verifiedRecord.hiddenDATPaths,
+            pathIndex: session.pathIndex
+        )
+        hiddenSpectrumIDs = projection.hiddenDATIDs
+    }
+
+    internal func rebuildSpectrumGroups() {
+        guard let dataset else { return }
+        let associated = (try? Self.computeAssociations(
+            spectra: dataset.spectra,
+            sxmFiles: dataset.files,
+            manualAssociationProjection: manualAssociationProjection,
+            checkCancellation: false
+        )) ?? SpectroscopyAssociationResult(
+            groupsByFileID: [:],
+            parentIDBySpectrumID: [:],
+            unassociatedSpectrumIDs: Set(dataset.spectra.map(\.id)),
+            spectraByFileID: [:],
+            associatedDATFilenamesByFileID: [:]
+        )
+        applySpectrumAssociations(associated)
+    }
+
+    internal func reconcileSingleSpectroscopyState() {
+        let groups = selection?.selectedFile.map {
+            presentedSpectrumGroups(for: $0)
+        } ?? []
+        singleSpectroscopyState.reconcile(with: groups)
+    }
+
+    internal func restoreSpectrumAxisPreferences() {
+        let groups = spectrumGroupsByFileID.values
+            .flatMap { $0 }
+            .map(SpectrumAxisRuntimeGroup.init)
+        guard let session = dataset?.activeDatasetSession else {
+            spectrumAxisState = SpectrumAxisPreferenceProjection.safeDefaults(
+                for: groups
+            )
+            spectrumAxisRestoreIssues = []
+            return
+        }
+        let projection = SpectrumAxisPreferenceProjection(
+            preferences: session.verifiedRecord.spectrumAxisPreferences,
+            groups: groups,
+            pathIndex: session.pathIndex
+        )
+        spectrumAxisState = projection.axisState
+        spectrumAxisRestoreIssues = projection.issues
+    }
+
+    // MARK: - Off-MainActor Association Computation
 
     /// Computes spectrum-to-SXM associations and compatible groups off the MainActor.
     public nonisolated static func computeAssociations(
@@ -398,6 +1113,37 @@ public final class SpectroscopyController {
         )
     }
 
+    /// Returns automatic SXM parent IDs for each spectrum (filename prefix first,
+    /// then binary-searched timestamp fallback), shared by association and metadata import.
+    internal nonisolated static func automaticParentIDs(
+        spectra: [SpectroscopyFile],
+        sxmFiles: [SXMMetadata]
+    ) -> [SpectroscopyFile.ID: SXMMetadata.ID] {
+        guard !sxmFiles.isEmpty else { return [:] }
+        let sxmByTime = sxmFiles.sorted { lhs, rhs in
+            if lhs.modifiedTime == rhs.modifiedTime {
+                return lhs.filename.localizedStandardCompare(rhs.filename)
+                    == .orderedAscending
+            }
+            return lhs.modifiedTime < rhs.modifiedTime
+        }
+        let prefixMatcher = BasenamePrefixMatcher(sxmFiles: sxmFiles)
+        var result: [SpectroscopyFile.ID: SXMMetadata.ID] = Dictionary(
+            minimumCapacity: spectra.count
+        )
+        for spectrum in spectra {
+            let spectrumBase = spectrum.path
+                .deletingPathExtension()
+                .lastPathComponent
+                .lowercased()
+            if let parent = prefixMatcher.match(spectrumBasenameLowercased: spectrumBase)
+                ?? automaticParentByTime(for: spectrum.modifiedTime, in: sxmByTime) {
+                result[spectrum.id] = parent.id
+            }
+        }
+        return result
+    }
+
     /// Binary-searches `sxmByTime` (sorted ascending by `modifiedTime`) for the
     /// latest scan at or before `modifiedTime`, falling back to the earliest scan
     /// when every scan is newer than `modifiedTime`.
@@ -428,7 +1174,8 @@ public final class SpectroscopyController {
         sidebarSelectedSpectrumIDs.removeAll()
         unassociatedSpectrumIDs.removeAll()
         manualAssociationProjection = nil
-        spectrumDragPayloads.removeAll()
+        clearAllDragPayloads()
+        cachedVisibleDisplayItems = nil
         spectrumAxisState.clear()
         spectrumAxisRestoreIssues.removeAll()
         associationRevision &+= 1

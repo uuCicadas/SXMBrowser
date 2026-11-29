@@ -1,13 +1,53 @@
 import AppKit
 import Foundation
+import Observation
 import SXMBrowserAppCore
 import SXMBrowserCore
 import UniformTypeIdentifiers
 
-extension AppModel {
+@Observable
+@MainActor
+public final class DatasetMetadataTransferController {
+    private enum TaskKey {
+        static let transfer = "metadataTransfer"
+    }
+
+    @ObservationIgnored private let dataset: DatasetSessionController
+    @ObservationIgnored private let selection: SelectionController
+    @ObservationIgnored private let spectroscopy: SpectroscopyController
+
+    @ObservationIgnored private let trackedTasks = TrackedTaskBag()
+    @ObservationIgnored internal var metadataTransferTask: Task<Void, Never>? {
+        didSet {
+            trackedTasks.set(metadataTransferTask, forKey: TaskKey.transfer)
+        }
+    }
+    @ObservationIgnored internal var metadataTransferID: UUID?
+
+    public init(
+        dataset: DatasetSessionController,
+        selection: SelectionController,
+        spectroscopy: SpectroscopyController
+    ) {
+        self.dataset = dataset
+        self.selection = selection
+        self.spectroscopy = spectroscopy
+    }
+
+    deinit {
+        trackedTasks.cancelAll()
+    }
+
     public func exportMetadata() {
-        guard canExportMetadata,
-              let session = activeDatasetSession else {
+        guard dataset.canExportMetadata,
+              let session = dataset.activeDatasetSession else {
+            dataset.reportValidationRejection(
+                title: dataset.isMetadataBusy ? "Metadata operation in progress" : "Metadata unavailable",
+                message: dataset.isMetadataBusy
+                    ? "Wait for the current metadata operation to finish."
+                    : "Open a folder with writable metadata before exporting.",
+                severity: .warning
+            )
             return
         }
         let identity = session.identity
@@ -16,87 +56,67 @@ extension AppModel {
         panel.allowedContentTypes = [.json]
         panel.canCreateDirectories = true
         panel.isExtensionHidden = false
-        panel.nameFieldStringValue = metadataExportFilename(
-            for: session.folderURL
-        )
+        panel.nameFieldStringValue = metadataExportFilename(for: session.folderURL)
         panel.prompt = "Export"
         guard panel.runModal() == .OK,
               let destination = panel.url else {
             return
         }
-        guard let currentSession = activeDatasetSession,
+        guard let currentSession = dataset.activeDatasetSession,
               currentSession.matches(identity),
-              datasetSessionGate.accepts(identity) else {
+              dataset.datasetSessionGate.accepts(identity) else {
+            dataset.reportValidationRejection(
+                title: "Folder changed",
+                message: "The open dataset changed before the metadata export started.",
+                severity: .warning
+            )
             return
         }
 
         let transferID = beginMetadataTransfer()
         let record = currentSession.verifiedRecord
-        status = "Exporting metadata..."
+        dataset.status = "Exporting metadata..."
         metadataTransferTask = Task { [weak self] in
             guard let self else { return }
             defer {
                 finishMetadataTransfer(id: transferID)
             }
             do {
-                guard metadataTransferAccepts(
-                    id: transferID,
-                    identity: identity
-                ) else {
+                guard metadataTransferAccepts(id: transferID, identity: identity) else {
                     return
                 }
-                let byteCount = try await runDetachedCancellable(
-                    priority: .userInitiated
-                ) {
+                let byteCount = try await runDetachedCancellable(priority: .userInitiated) {
                     try Task.checkCancellation()
-                    let transfer = try DatasetMetadataTransferV1(
-                        exporting: record
-                    )
-                    let data = try DatasetMetadataTransferCodec().encode(
-                        transfer
-                    )
+                    let transfer = try DatasetMetadataTransferV1(exporting: record)
+                    let data = try DatasetMetadataTransferCodec().encode(transfer)
                     try Task.checkCancellation()
-                    let didAccess = destination
-                        .startAccessingSecurityScopedResource()
+                    let didAccess = destination.startAccessingSecurityScopedResource()
                     defer {
                         if didAccess {
-                            destination
-                                .stopAccessingSecurityScopedResource()
+                            destination.stopAccessingSecurityScopedResource()
                         }
                     }
                     try data.write(to: destination, options: .atomic)
                     return data.count
                 }
                 try Task.checkCancellation()
-                guard metadataTransferAccepts(
-                    id: transferID,
-                    identity: identity
-                ) else {
+                guard metadataTransferAccepts(id: transferID, identity: identity) else {
                     return
                 }
-                status =
-                    "Exported metadata to "
-                    + "\(destination.lastPathComponent) "
-                    + "(\(byteCount) bytes)."
-                presentToast(
+                dataset.status =
+                    "Exported metadata to \(destination.lastPathComponent) (\(byteCount) bytes)."
+                dataset.presentToast(
                     title: "Metadata exported",
-                    message:
-                        "\(destination.lastPathComponent) "
-                        + "(\(byteCount) bytes)"
+                    message: "\(destination.lastPathComponent) (\(byteCount) bytes)"
                 )
             } catch is CancellationError {
                 return
             } catch {
-                guard metadataTransferAccepts(
-                    id: transferID,
-                    identity: identity
-                ) else {
+                guard metadataTransferAccepts(id: transferID, identity: identity) else {
                     return
                 }
-                status =
-                    "Metadata export failed: "
-                    + error.localizedDescription
-                _ = presentBanner(
+                dataset.status = "Metadata export failed: \(error.localizedDescription)"
+                _ = dataset.presentBanner(
                     title: "Metadata export failed",
                     message: error.localizedDescription,
                     severity: .error
@@ -106,8 +126,15 @@ extension AppModel {
     }
 
     public func importMetadata() {
-        guard canImportMetadata,
-              let session = activeDatasetSession else {
+        guard dataset.canImportMetadata,
+              let session = dataset.activeDatasetSession else {
+            dataset.reportValidationRejection(
+                title: dataset.isMetadataBusy ? "Metadata operation in progress" : "Metadata unavailable",
+                message: dataset.isMetadataBusy
+                    ? "Wait for the current metadata operation to finish."
+                    : "Open a folder with writable metadata before importing.",
+                severity: .warning
+            )
             return
         }
         let identity = session.identity
@@ -122,14 +149,19 @@ extension AppModel {
               let sourceURL = panel.url else {
             return
         }
-        guard let currentSession = activeDatasetSession,
+        guard let currentSession = dataset.activeDatasetSession,
               currentSession.matches(identity),
-              datasetSessionGate.accepts(identity) else {
+              dataset.datasetSessionGate.accepts(identity) else {
+            dataset.reportValidationRejection(
+                title: "Folder changed",
+                message: "The open dataset changed before the metadata import started.",
+                severity: .warning
+            )
             return
         }
 
         let workflowID = UUID()
-        metadataImportWorkflow = MetadataImportWorkflow(
+        dataset.metadataImportWorkflow = MetadataImportWorkflow(
             id: workflowID,
             sourceURL: sourceURL,
             sessionIdentity: identity,
@@ -140,7 +172,7 @@ extension AppModel {
         )
         let transferID = beginMetadataTransfer()
         let baselineRecord = currentSession.verifiedRecord
-        status = "Preparing metadata import..."
+        dataset.status = "Preparing metadata import..."
 
         metadataTransferTask = Task { [weak self] in
             guard let self else { return }
@@ -155,9 +187,7 @@ extension AppModel {
                 ) else {
                     return
                 }
-                let inventory = try makeMetadataImportInventory(
-                    for: currentSession
-                )
+                let inventory = try makeMetadataImportInventory(for: currentSession)
                 try Task.checkCancellation()
                 guard metadataTransferAccepts(
                     id: transferID,
@@ -167,12 +197,8 @@ extension AppModel {
                     return
                 }
 
-                let fileSignature = try await runDetachedCancellable(
-                    priority: .userInitiated
-                ) {
-                    try Self.makeDatasetInventorySignature(
-                        for: currentSession.folderURL
-                    )
+                let fileSignature = try await runDetachedCancellable(priority: .userInitiated) {
+                    try Self.makeDatasetInventorySignature(for: currentSession.folderURL)
                 }
                 try Task.checkCancellation()
                 guard metadataTransferAccepts(
@@ -183,20 +209,15 @@ extension AppModel {
                     return
                 }
 
-                let transfer = try await runDetachedCancellable(
-                    priority: .userInitiated
-                ) {
+                let transfer = try await runDetachedCancellable(priority: .userInitiated) {
                     try Task.checkCancellation()
-                    let didAccess = sourceURL
-                        .startAccessingSecurityScopedResource()
+                    let didAccess = sourceURL.startAccessingSecurityScopedResource()
                     defer {
                         if didAccess {
-                            sourceURL
-                                .stopAccessingSecurityScopedResource()
+                            sourceURL.stopAccessingSecurityScopedResource()
                         }
                     }
-                    return try DatasetMetadataTransferCodec()
-                        .decode(contentsOf: sourceURL)
+                    return try DatasetMetadataTransferCodec().decode(contentsOf: sourceURL)
                 }
                 try Task.checkCancellation()
                 guard metadataTransferAccepts(
@@ -207,9 +228,7 @@ extension AppModel {
                     return
                 }
 
-                let plan = try await runDetachedCancellable(
-                    priority: .userInitiated
-                ) {
+                let plan = try await runDetachedCancellable(priority: .userInitiated) {
                     try DatasetMetadataImportPlanner().plan(
                         transfer: transfer,
                         into: baselineRecord,
@@ -222,15 +241,15 @@ extension AppModel {
                     id: transferID,
                     identity: identity,
                     workflowID: workflowID
-                ), var workflow = metadataImportWorkflow else {
+                ), var workflow = dataset.metadataImportWorkflow else {
                     return
                 }
                 workflow.inventory = inventory
                 workflow.fileSignature = fileSignature
                 workflow.plan = plan
                 workflow.phase = .preview
-                metadataImportWorkflow = workflow
-                status = plan.hasChanges
+                dataset.metadataImportWorkflow = workflow
+                dataset.status = plan.hasChanges
                     ? "Metadata import is ready for review."
                     : "Nothing to import."
             } catch is CancellationError {
@@ -248,41 +267,62 @@ extension AppModel {
     }
 
     public func confirmMetadataImport() {
-        guard var workflow = metadataImportWorkflow,
+        guard var workflow = dataset.metadataImportWorkflow,
               let baselineInventory = workflow.inventory,
               let baselineFileSignature = workflow.fileSignature,
               let plan = workflow.plan else {
+            dataset.reportValidationRejection(
+                title: "Import preview unavailable",
+                message: "Wait for the metadata import preview to finish loading.",
+                severity: .warning
+            )
             return
         }
         switch workflow.phase {
         case .preview, .failed:
             break
         case .loading, .applying, .completed:
+            dataset.reportValidationRejection(
+                title: "Import busy",
+                message: "The metadata import cannot be started in its current state.",
+                severity: .warning
+            )
             return
         }
         guard plan.canApply else {
             workflow.phase = .failed(
                 "The preview has unresolved conflicts and cannot be applied."
             )
-            metadataImportWorkflow = workflow
-            status = "Metadata import has unresolved conflicts."
+            dataset.metadataImportWorkflow = workflow
+            dataset.reportValidationRejection(
+                title: "Unresolved conflicts",
+                message: "Metadata import has unresolved conflicts.",
+                severity: .warning
+            )
             return
         }
         guard plan.hasChanges else {
             workflow.phase = .completed("Nothing to import.")
-            metadataImportWorkflow = workflow
-            status = "Nothing to import."
+            dataset.metadataImportWorkflow = workflow
+            dataset.reportValidationRejection(
+                title: "Nothing to import",
+                message: "Nothing to import.",
+                severity: .information
+            )
             return
         }
-        guard let session = activeDatasetSession,
+        guard let session = dataset.activeDatasetSession,
               session.matches(workflow.sessionIdentity),
-              datasetSessionGate.accepts(workflow.sessionIdentity) else {
+              dataset.datasetSessionGate.accepts(workflow.sessionIdentity) else {
             workflow.phase = .failed(
-                MetadataTransferWorkflowError.sessionChanged
-                    .localizedDescription
+                MetadataTransferWorkflowError.sessionChanged.localizedDescription
             )
-            metadataImportWorkflow = workflow
-            status = "Metadata import preview is no longer current."
+            dataset.metadataImportWorkflow = workflow
+            dataset.reportValidationRejection(
+                title: "Dataset changed",
+                message: "Metadata import preview is no longer current.",
+                severity: .warning
+            )
             return
         }
 
@@ -291,8 +331,8 @@ extension AppModel {
         let datasetID = session.datasetID
         let transferID = beginMetadataTransfer()
         workflow.phase = .applying
-        metadataImportWorkflow = workflow
-        status = "Applying metadata import..."
+        dataset.metadataImportWorkflow = workflow
+        dataset.status = "Applying metadata import..."
 
         metadataTransferTask = Task { [weak self] in
             guard let self else { return }
@@ -308,14 +348,11 @@ extension AppModel {
                 ) else {
                     return
                 }
-                let currentFileSignature =
-                    try await runDetachedCancellable(
-                        priority: .userInitiated
-                    ) {
-                        try Self.makeDatasetInventorySignature(
-                            for: session.folderURL
-                        )
-                    }
+                let currentFileSignature = try await runDetachedCancellable(
+                    priority: .userInitiated
+                ) {
+                    try Self.makeDatasetInventorySignature(for: session.folderURL)
+                }
                 try Task.checkCancellation()
                 guard metadataTransferAccepts(
                     id: transferID,
@@ -328,8 +365,7 @@ extension AppModel {
                     throw MetadataTransferWorkflowError.inventoryChanged
                 }
 
-                let currentInventory =
-                    try makeMetadataImportInventory(for: session)
+                let currentInventory = try makeMetadataImportInventory(for: session)
                 guard currentInventory == baselineInventory else {
                     throw MetadataTransferWorkflowError.inventoryChanged
                 }
@@ -343,7 +379,7 @@ extension AppModel {
                 }
 
                 let updatedAt = Date()
-                let verifiedRecord = try await metadataStore.updateDataset(
+                let verifiedRecord = try await dataset.metadataStore.updateDataset(
                     id: datasetID,
                     updatedAt: updatedAt
                 ) { record in
@@ -358,7 +394,7 @@ extension AppModel {
                     id: transferID,
                     identity: identity,
                     workflowID: workflowID
-                ), let currentSession = activeDatasetSession,
+                ), let currentSession = dataset.activeDatasetSession,
                    currentSession.matches(identity) else {
                     return
                 }
@@ -370,36 +406,31 @@ extension AppModel {
                     verifiedRecord: verifiedRecord,
                     pathIndex: currentSession.pathIndex
                 )
-                guard datasetSessionGate.activate(updatedSession) else {
+                guard dataset.datasetSessionGate.activate(updatedSession) else {
                     throw MetadataTransferWorkflowError.sessionChanged
                 }
 
-                activeDatasetSession = updatedSession
-                publishUpdatedTagPresentation(
+                dataset.activeDatasetSession = updatedSession
+                dataset.publishUpdatedTagPresentation(
                     tags: verifiedRecord.tags,
                     expandingTagID: nil,
                     activeTagResolution: .firstAvailable,
                     datasetID: verifiedRecord.id
                 )
-                restoreManualSpectrumAssociations()
-                restoreHiddenSpectrumVisibility()
-                rebuildSpectrumGroups()
-                ensureSelectionIsVisible()
+                spectroscopy.restoreManualSpectrumAssociations()
+                spectroscopy.restoreHiddenSpectrumVisibility()
+                spectroscopy.rebuildSpectrumGroups()
+                selection.ensureSelectionIsVisible()
 
-                let report = metadataImportCompletionMessage(
-                    for: plan.summary
-                )
-                guard var completedWorkflow = metadataImportWorkflow,
+                let report = metadataImportCompletionMessage(for: plan.summary)
+                guard var completedWorkflow = dataset.metadataImportWorkflow,
                       completedWorkflow.id == workflowID else {
                     return
                 }
                 completedWorkflow.phase = .completed(report)
-                metadataImportWorkflow = completedWorkflow
-                status = report
-                presentToast(
-                    title: "Metadata imported",
-                    message: report
-                )
+                dataset.metadataImportWorkflow = completedWorkflow
+                dataset.status = report
+                dataset.presentToast(title: "Metadata imported", message: report)
             } catch is CancellationError {
                 return
             } catch {
@@ -415,13 +446,19 @@ extension AppModel {
     }
 
     public func dismissMetadataImport() {
-        guard let workflow = metadataImportWorkflow else { return }
+        guard let workflow = dataset.metadataImportWorkflow else { return }
         if case .applying = workflow.phase {
+            dataset.reportValidationRejection(
+                title: "Import in progress",
+                message: "Wait for the metadata import to finish before closing.",
+                severity: .warning
+            )
             return
         }
         cancelMetadataTransfer(clearImportWorkflow: true)
     }
 
+    // MARK: - Internal Helpers
 
     internal func metadataExportFilename(for folderURL: URL) -> String {
         let rawName = folderURL.lastPathComponent
@@ -434,7 +471,7 @@ extension AppModel {
     internal func beginMetadataTransfer(id: UUID = UUID()) -> UUID {
         metadataTransferTask?.cancel()
         metadataTransferID = id
-        isMetadataTransferInFlight = true
+        dataset.isMetadataTransferInFlight = true
         return id
     }
 
@@ -442,18 +479,16 @@ extension AppModel {
         guard metadataTransferID == id else { return }
         metadataTransferID = nil
         metadataTransferTask = nil
-        isMetadataTransferInFlight = false
+        dataset.isMetadataTransferInFlight = false
     }
 
-    internal func cancelMetadataTransfer(
-        clearImportWorkflow: Bool
-    ) {
+    internal func cancelMetadataTransfer(clearImportWorkflow: Bool) {
         metadataTransferID = nil
         metadataTransferTask?.cancel()
         metadataTransferTask = nil
-        isMetadataTransferInFlight = false
+        dataset.isMetadataTransferInFlight = false
         if clearImportWorkflow {
-            metadataImportWorkflow = nil
+            dataset.metadataImportWorkflow = nil
         }
     }
 
@@ -463,13 +498,13 @@ extension AppModel {
         workflowID: UUID? = nil
     ) -> Bool {
         guard metadataTransferID == id,
-              datasetSessionGate.accepts(identity),
-              let session = activeDatasetSession,
+              dataset.datasetSessionGate.accepts(identity),
+              let session = dataset.activeDatasetSession,
               session.matches(identity) else {
             return false
         }
         if let workflowID {
-            return metadataImportWorkflow?.id == workflowID
+            return dataset.metadataImportWorkflow?.id == workflowID
         }
         return true
     }
@@ -485,14 +520,14 @@ extension AppModel {
             id: transferID,
             identity: identity,
             workflowID: workflowID
-        ), var workflow = metadataImportWorkflow else {
+        ), var workflow = dataset.metadataImportWorkflow else {
             return
         }
         let message = "\(prefix): \(error.localizedDescription)"
         workflow.phase = .failed(message)
-        metadataImportWorkflow = workflow
-        status = message
-        _ = presentBanner(
+        dataset.metadataImportWorkflow = workflow
+        dataset.status = message
+        _ = dataset.presentBanner(
             title: prefix,
             message: error.localizedDescription,
             severity: .error
@@ -502,48 +537,30 @@ extension AppModel {
     internal func makeMetadataImportInventory(
         for session: ActiveDatasetSession
     ) throws -> DatasetMetadataImportInventory {
-        guard let revisionID = datasetInventoryRevisionID else {
+        guard let revisionID = dataset.datasetInventoryRevisionID else {
             throw MetadataTransferWorkflowError.inventoryUnavailable
         }
 
-        let sxmPaths = try files.map { file in
+        let sxmPaths = try dataset.files.map { file in
             guard let path = session.pathIndex.sxmPath(for: file.id) else {
-                throw MetadataTransferWorkflowError
-                    .sxmPathUnavailable(file.filename)
+                throw MetadataTransferWorkflowError.sxmPathUnavailable(file.filename)
             }
             return path
         }
-        let sxmByTime = files.sorted { lhs, rhs in
-            if lhs.modifiedTime == rhs.modifiedTime {
-                return lhs.filename.localizedStandardCompare(rhs.filename)
-                    == .orderedAscending
+        let automaticParents = SpectroscopyController.automaticParentIDs(
+            spectra: dataset.spectra,
+            sxmFiles: dataset.files
+        )
+        let datFiles = try dataset.spectra.map { spectrum in
+            guard let path = session.pathIndex.datPath(for: spectrum.id) else {
+                throw MetadataTransferWorkflowError.datPathUnavailable(spectrum.filename)
             }
-            return lhs.modifiedTime < rhs.modifiedTime
-        }
-        let sxmByName = files.sorted {
-            sxmBasename($0).count > sxmBasename($1).count
-        }
-        let datFiles = try spectra.map { spectrum in
-            guard let path = session.pathIndex.datPath(
-                for: spectrum.id
-            ) else {
-                throw MetadataTransferWorkflowError
-                    .datPathUnavailable(spectrum.filename)
-            }
-            let automaticParent = automaticSpectrumParent(
-                for: spectrum,
-                sxmFilesByTime: sxmByTime,
-                sxmFilesByDescendingBasenameLength: sxmByName
-            )
             let automaticParentPath: DatasetRelativePath?
-            if let automaticParent {
-                guard let path = session.pathIndex.sxmPath(
-                    for: automaticParent.id
-                ) else {
-                    throw MetadataTransferWorkflowError
-                        .automaticParentPathUnavailable(
-                            spectrum.filename
-                        )
+            if let automaticParentID = automaticParents[spectrum.id] {
+                guard let path = session.pathIndex.sxmPath(for: automaticParentID) else {
+                    throw MetadataTransferWorkflowError.automaticParentPathUnavailable(
+                        spectrum.filename
+                    )
                 }
                 automaticParentPath = path
             } else {
@@ -555,8 +572,7 @@ extension AppModel {
                 kind: spectrum.kind,
                 experiment: spectrum.experiment,
                 experimentIdentity: spectrum.experimentIdentity,
-                schemaFingerprint:
-                    spectrum.curve.columnSchema.fingerprint,
+                schemaFingerprint: spectrum.curve.columnSchema.fingerprint,
                 columns: spectrum.curve.columns,
                 automaticParentSXMPath: automaticParentPath
             )
@@ -602,21 +618,18 @@ extension AppModel {
 
             let values = try url.resourceValues(forKeys: resourceKeys)
             guard values.isRegularFile == true else {
-                throw MetadataTransferWorkflowError
-                    .inventoryFileIsNotRegular(url.lastPathComponent)
+                throw MetadataTransferWorkflowError.inventoryFileIsNotRegular(
+                    url.lastPathComponent
+                )
             }
             guard let byteCount = values.fileSize,
                   byteCount >= 0,
                   let modifiedAt = values.contentModificationDate else {
-                throw MetadataTransferWorkflowError
-                    .inventoryFileAttributesUnavailable(
-                        url.lastPathComponent
-                    )
+                throw MetadataTransferWorkflowError.inventoryFileAttributesUnavailable(
+                    url.lastPathComponent
+                )
             }
-            let path = try DatasetRelativePath(
-                url.lastPathComponent,
-                requiring: kind
-            )
+            let path = try DatasetRelativePath(url.lastPathComponent, requiring: kind)
             stamps.append(
                 try DatasetInventoryFileStamp(
                     path: path,
@@ -642,11 +655,9 @@ extension AppModel {
         }
         if summary.resolvedConflictCount > 0 {
             message +=
-                " Kept existing values for "
-                + "\(summary.resolvedConflictCount) conflict"
+                " Kept existing values for \(summary.resolvedConflictCount) conflict"
                 + (summary.resolvedConflictCount == 1 ? "." : "s.")
         }
         return message
     }
-
 }
