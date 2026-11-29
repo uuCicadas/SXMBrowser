@@ -115,7 +115,7 @@ func renderedImagesAndPNGExportUseExplicitSRGBAndBackgroundSafeDownsampling() as
         values: (0..<(256 * 128)).map(Float.init)
     )
 
-    let fullImage = try SXMRenderer.renderImage(
+    let fullCG = try SXMRenderer.renderImage(
         matrix: matrix,
         options: RenderOptions(
             channel: "Z",
@@ -124,7 +124,6 @@ func renderedImagesAndPNGExportUseExplicitSRGBAndBackgroundSafeDownsampling() as
             palette: .duskViolet
         )
     )
-    let fullCG = try #require(fullImage.cgImage(forProposedRect: nil, context: nil, hints: nil))
     #expect(fullCG.colorSpace?.name == CGColorSpace.sRGB)
 
     let thumbDims: (width: Int, height: Int, colorSpaceName: String?) = try await Task.detached {
@@ -138,8 +137,7 @@ func renderedImagesAndPNGExportUseExplicitSRGBAndBackgroundSafeDownsampling() as
                 outputSize: 64
             )
         )
-        let cg = try #require(thumb.cgImage(forProposedRect: nil, context: nil, hints: nil))
-        return (Int(thumb.size.width), Int(thumb.size.height), cg.colorSpace?.name as String?)
+        return (thumb.width, thumb.height, thumb.colorSpace?.name as String?)
     }.value
 
     #expect(thumbDims.width == 64)

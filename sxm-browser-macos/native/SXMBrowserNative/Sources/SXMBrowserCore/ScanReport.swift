@@ -46,3 +46,16 @@ public struct ScanReport<Item: Sendable>: Sendable {
 
 extension ScanReport: Equatable where Item: Equatable {}
 extension ScanReport: Codable where Item: Codable {}
+
+public enum SXMScanPathOrdering: Sendable {
+    public static func orderedBefore(_ lhs: URL, _ rhs: URL) -> Bool {
+        let filenameOrder = lhs.lastPathComponent.localizedStandardCompare(rhs.lastPathComponent)
+        if filenameOrder != .orderedSame {
+            return filenameOrder == .orderedAscending
+        }
+        return lhs.standardizedFileURL.path.compare(
+            rhs.standardizedFileURL.path,
+            options: .literal
+        ) == .orderedAscending
+    }
+}

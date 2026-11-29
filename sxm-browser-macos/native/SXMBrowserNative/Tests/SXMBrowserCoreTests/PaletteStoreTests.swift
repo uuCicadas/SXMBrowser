@@ -33,7 +33,37 @@ func bundledPaletteCatalogUsesVersionControlledStops() {
             PaletteStop(1.00, 1.000, 1.000, 1.000),
         ]
     )
-    #expect(PaletteName.allCases == [.blueViolet, .duskViolet, .ember, .gray])
+    #expect(
+        PaletteName.allCases == [
+            .blueViolet,
+            .duskViolet,
+            .ember,
+            .gray,
+            .gwyddion,
+            .coolwarm,
+        ]
+    )
+    #expect(PaletteName.gwyddion.label == "Gwyddion")
+    #expect(PaletteName.coolwarm.label == "Coolwarm")
+    let gwyddionStops = store.stops(for: .gwyddion)
+    #expect(gwyddionStops.count == 257)
+    #expect(gwyddionStops.first == PaletteStop(0.0, 0.0, 0.0, 0.0))
+    #expect(gwyddionStops.last == PaletteStop(1.0, 1.0, 1.0, 1.0))
+
+    let coolwarmStops = store.stops(for: .coolwarm)
+    #expect(coolwarmStops.count == 257)
+    #expect(coolwarmStops[0].position == 0.0)
+    #expect(abs(coolwarmStops[0].r - 59.0 / 255.0) < 1e-12)
+    #expect(abs(coolwarmStops[0].g - 76.0 / 255.0) < 1e-12)
+    #expect(abs(coolwarmStops[0].b - 192.0 / 255.0) < 1e-12)
+    #expect(coolwarmStops[128].position == 0.5)
+    #expect(abs(coolwarmStops[128].r - 221.0 / 255.0) < 1e-12)
+    #expect(abs(coolwarmStops[128].g - 221.0 / 255.0) < 1e-12)
+    #expect(abs(coolwarmStops[128].b - 221.0 / 255.0) < 1e-12)
+    #expect(coolwarmStops[256].position == 1.0)
+    #expect(abs(coolwarmStops[256].r - 180.0 / 255.0) < 1e-12)
+    #expect(abs(coolwarmStops[256].g - 4.0 / 255.0) < 1e-12)
+    #expect(abs(coolwarmStops[256].b - 38.0 / 255.0) < 1e-12)
     #expect(PaletteName(rawValue: "flame") == nil)
     #expect(PaletteName(rawValue: "deepBlue") == nil)
 }

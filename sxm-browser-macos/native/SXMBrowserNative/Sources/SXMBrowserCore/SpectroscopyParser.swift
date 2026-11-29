@@ -45,7 +45,7 @@ public final class SpectroscopyParser: Sendable {
         )
         let spectroscopyURLs = urls
             .filter { $0.pathExtension.lowercased() == "dat" }
-            .sorted(by: spectroscopyScanURLOrderedBefore)
+            .sorted(by: SXMScanPathOrdering.orderedBefore)
 
         var output: [SpectroscopyFile] = []
         var issues: [ScanIssue] = []
@@ -175,16 +175,15 @@ public final class SpectroscopyParser: Sendable {
             }
             var parsedValues: [Double] = []
             parsedValues.reserveCapacity(columns.count)
-            var isCompleteRow = true
+            var isValidRow = true
             for index in columns.indices {
-                guard let value = parseEngineeringDouble(values[index]),
-                      value.isFinite else {
-                    isCompleteRow = false
+                guard let value = parseSpectroscopyCell(values[index]) else {
+                    isValidRow = false
                     break
                 }
                 parsedValues.append(value)
             }
-            guard isCompleteRow else {
+            guard isValidRow else {
                 badLineCount += 1
                 continue
             }
@@ -193,20 +192,32 @@ public final class SpectroscopyParser: Sendable {
             }
         }
         try Task.checkCancellation()
-        let xs = valuesByColumn[columns[xIndex]] ?? []
-        let ys = valuesByColumn[columns[yIndex]] ?? []
-        guard xs.count >= 2, ys.count == xs.count else {
+        let resolvedPair = bestPlottableColumnPair(
+            columns: columns,
+            valuesByColumn: valuesByColumn,
+            preferredXIndex: xIndex,
+            preferredYIndex: yIndex
+        )
+        guard resolvedPair.pairCount >= 2 else {
             throw SpectroscopyParserError.insufficientValidRows(
                 url,
-                validRowCount: min(xs.count, ys.count),
+                validRowCount: resolvedPair.pairCount,
                 badLineCount: badLineCount
             )
         }
 
+        let resolvedXIndex = resolvedPair.xIndex
+        let resolvedYIndex = resolvedPair.yIndex
+        let defaultFinitePairs = SpectroscopyCurve.finitePoints(
+            xs: valuesByColumn[columns[resolvedXIndex]] ?? [],
+            ys: valuesByColumn[columns[resolvedYIndex]] ?? []
+        )
+        let xs = defaultFinitePairs.map(\.x)
+        let ys = defaultFinitePairs.map(\.y)
         let resourceValues = try? url.resourceValues(forKeys: [.contentModificationDateKey])
         let modifiedTime = resourceValues?.contentModificationDate ?? Date.distantPast
-        let xLabel = columns[xIndex]
-        let yLabel = columns[yIndex]
+        let xLabel = columns[resolvedXIndex]
+        let yLabel = columns[resolvedYIndex]
         let curve = SpectroscopyCurve(
             filename: url.lastPathComponent,
             modifiedTime: modifiedTime,
@@ -240,15 +251,51 @@ public final class SpectroscopyParser: Sendable {
     }
 }
 
-private func spectroscopyScanURLOrderedBefore(_ lhs: URL, _ rhs: URL) -> Bool {
-    let filenameOrder = lhs.lastPathComponent.localizedStandardCompare(rhs.lastPathComponent)
-    if filenameOrder != .orderedSame {
-        return filenameOrder == .orderedAscending
+private func finitePointPairCount(xs: [Double], ys: [Double]) -> Int {
+    var count = 0
+    for (x, y) in zip(xs, ys) where x.isFinite && y.isFinite {
+        count += 1
     }
-    return lhs.standardizedFileURL.path.compare(
-        rhs.standardizedFileURL.path,
-        options: .literal
-    ) == .orderedAscending
+    return count
+}
+
+private func bestPlottableColumnPair(
+    columns: [String],
+    valuesByColumn: [String: [Double]],
+    preferredXIndex: Int,
+    preferredYIndex: Int
+) -> (xIndex: Int, yIndex: Int, pairCount: Int) {
+    let preferredXs = valuesByColumn[columns[preferredXIndex]] ?? []
+    let preferredYs = valuesByColumn[columns[preferredYIndex]] ?? []
+    let preferredCount = finitePointPairCount(xs: preferredXs, ys: preferredYs)
+    if preferredCount >= 2 {
+        return (preferredXIndex, preferredYIndex, preferredCount)
+    }
+
+    var bestX = preferredXIndex
+    var bestY = preferredYIndex
+    var bestCount = preferredCount
+
+    for candidateX in columns.indices {
+        let xs = valuesByColumn[columns[candidateX]] ?? []
+        for candidateY in columns.indices where candidateY != candidateX {
+            if candidateX == preferredXIndex && candidateY == preferredYIndex {
+                continue
+            }
+            let ys = valuesByColumn[columns[candidateY]] ?? []
+            let pairCount = finitePointPairCount(xs: xs, ys: ys)
+            if pairCount >= 2 {
+                return (candidateX, candidateY, pairCount)
+            }
+            if pairCount > bestCount {
+                bestX = candidateX
+                bestY = candidateY
+                bestCount = pairCount
+            }
+        }
+    }
+
+    return (bestX, bestY, bestCount)
 }
 
 private func parseSpectroscopyHeader(_ text: String) -> [String: String] {
@@ -353,6 +400,21 @@ private func parseSpectroscopyDate(_ value: String?) -> Date? {
 private func readUpTo(_ handle: FileHandle, count: Int) throws -> Data {
     guard count > 0 else { return Data() }
     return try handle.read(upToCount: count) ?? Data()
+}
+
+func parseSpectroscopyCell(_ raw: String) -> Double? {
+    if let finite = parseEngineeringDouble(raw) {
+        return finite
+    }
+    let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+    guard !trimmed.isEmpty else { return nil }
+    if trimmed.uppercased() == "N/A" {
+        return .nan
+    }
+    if let parsed = Double(trimmed), !parsed.isFinite {
+        return .nan
+    }
+    return nil
 }
 
 public func parseEngineeringDouble(_ raw: String) -> Double? {

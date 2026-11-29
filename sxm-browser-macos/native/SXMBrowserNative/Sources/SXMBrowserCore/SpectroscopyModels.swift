@@ -1,4 +1,3 @@
-import AppKit
 import Foundation
 
 public enum SpectroscopyKind: String, Codable, Sendable {
@@ -36,7 +35,7 @@ public struct SpectroscopyColumnSchema: Codable, Hashable, Sendable {
     public init(columns: [String]) {
         let normalizedColumns = columns.map(Self.normalize)
         self.normalizedColumns = normalizedColumns
-        self.fingerprint = Self.makeFingerprint(for: normalizedColumns)
+        self.fingerprint = deterministicFingerprint(normalizedColumns)
     }
 
     public static func normalize(_ column: String) -> String {
@@ -45,18 +44,6 @@ public struct SpectroscopyColumnSchema: Codable, Hashable, Sendable {
             .split(whereSeparator: \.isWhitespace)
             .joined(separator: " ")
             .lowercased(with: Locale(identifier: "en_US_POSIX"))
-    }
-
-    private static func makeFingerprint(for columns: [String]) -> String {
-        let identity = columns
-            .map { "\($0.utf8.count):\($0)" }
-            .joined(separator: "|")
-        var hash: UInt64 = 14_695_981_039_346_656_037
-        for byte in identity.utf8 {
-            hash ^= UInt64(byte)
-            hash &*= 1_099_511_628_211
-        }
-        return String(format: "%016llx", hash)
     }
 }
 
@@ -106,6 +93,7 @@ public struct SpectroscopyCurve: Identifiable, Hashable, Sendable {
     public let valuesByColumn: [String: [Double]]
     public let x: [Double]
     public let y: [Double]
+    public let columnSchema: SpectroscopyColumnSchema
 
     public init(
         id: UUID = UUID(),
@@ -123,10 +111,7 @@ public struct SpectroscopyCurve: Identifiable, Hashable, Sendable {
         self.valuesByColumn = valuesByColumn
         self.x = x
         self.y = y
-    }
-
-    public var columnSchema: SpectroscopyColumnSchema {
-        SpectroscopyColumnSchema(columns: columns)
+        self.columnSchema = SpectroscopyColumnSchema(columns: columns)
     }
 
     public func points(xColumn: String, yColumn: String) -> [(x: Double, y: Double)]? {
@@ -136,7 +121,7 @@ public struct SpectroscopyCurve: Identifiable, Hashable, Sendable {
               let ys = valuesByColumn[yKey] else {
             return nil
         }
-        return Array(zip(xs, ys)).map { (x: $0.0, y: $0.1) }
+        return Self.finitePoints(xs: xs, ys: ys)
     }
 
     fileprivate func points(xColumnIndex: Int, yColumnIndex: Int) -> [(x: Double, y: Double)]? {
@@ -146,7 +131,14 @@ public struct SpectroscopyCurve: Identifiable, Hashable, Sendable {
               let ys = valuesByColumn[columns[yColumnIndex]] else {
             return nil
         }
-        return Array(zip(xs, ys)).map { (x: $0.0, y: $0.1) }
+        return Self.finitePoints(xs: xs, ys: ys)
+    }
+
+    static func finitePoints(xs: [Double], ys: [Double]) -> [(x: Double, y: Double)] {
+        zip(xs, ys).compactMap { x, y in
+            guard x.isFinite, y.isFinite else { return nil }
+            return (x: x, y: y)
+        }
     }
 
     private func columnKey(matching requestedColumn: String) -> String? {
@@ -306,18 +298,16 @@ public struct SpectroscopyGroup: Identifiable, Hashable, Sendable {
         xColumn: String,
         yColumn: String
     ) -> [(x: Double, y: Double)]? {
-        guard spectra.contains(where: { $0.id == spectrum.id }),
-              spectrum.kind == kind,
-              spectrum.curve.columnSchema == columnSchema,
-              let canonicalX = canonicalColumn(matching: xColumn),
-              let canonicalY = canonicalColumn(matching: yColumn),
-              let xIndex = availableColumns.firstIndex(of: canonicalX),
-              let yIndex = availableColumns.firstIndex(of: canonicalY) else {
+        guard let indices = resolvedColumnIndices(
+            for: spectrum,
+            xColumn: xColumn,
+            yColumn: yColumn
+        ) else {
             return nil
         }
         return spectrum.curve.points(
-            xColumnIndex: xIndex,
-            yColumnIndex: yIndex
+            xColumnIndex: indices.xIndex,
+            yColumnIndex: indices.yIndex
         )
     }
 
@@ -329,16 +319,35 @@ public struct SpectroscopyGroup: Identifiable, Hashable, Sendable {
         xColumn: String,
         yColumn: String
     ) -> (x: [Double], y: [Double])? {
+        guard let indices = resolvedColumnIndices(
+            for: spectrum,
+            xColumn: xColumn,
+            yColumn: yColumn
+        ),
+        spectrum.curve.columns.indices.contains(indices.xIndex),
+        spectrum.curve.columns.indices.contains(indices.yIndex),
+        let xValues = spectrum.curve.valuesByColumn[spectrum.curve.columns[indices.xIndex]],
+        let yValues = spectrum.curve.valuesByColumn[spectrum.curve.columns[indices.yIndex]] else {
+            return nil
+        }
+        return (xValues, yValues)
+    }
+
+    private func resolvedColumnIndices(
+        for spectrum: SpectroscopyFile,
+        xColumn: String,
+        yColumn: String
+    ) -> (xIndex: Int, yIndex: Int)? {
         guard spectra.contains(where: { $0.id == spectrum.id }),
               spectrum.kind == kind,
               spectrum.curve.columnSchema == columnSchema,
               let canonicalX = canonicalColumn(matching: xColumn),
               let canonicalY = canonicalColumn(matching: yColumn),
-              let xValues = spectrum.curve.valuesByColumn[canonicalX],
-              let yValues = spectrum.curve.valuesByColumn[canonicalY] else {
+              let xIndex = availableColumns.firstIndex(of: canonicalX),
+              let yIndex = availableColumns.firstIndex(of: canonicalY) else {
             return nil
         }
-        return (xValues, yValues)
+        return (xIndex, yIndex)
     }
 
     public static func == (lhs: SpectroscopyGroup, rhs: SpectroscopyGroup) -> Bool {

@@ -1,5 +1,6 @@
-import AppKit
+import CoreGraphics
 import Foundation
+import ImageIO
 import SXMBrowserCore
 
 private enum SmokeFailure: Error {
@@ -256,7 +257,7 @@ private func validateFirstRender(
     let processed: Matrix
     let statistics: MatrixStatistics
     let histogram: HistogramDistribution
-    let image: NSImage
+    let image: CGImage
 
     do {
         processed = try SXMRenderer.processedMatrix(
@@ -311,8 +312,8 @@ private func validateFirstRender(
         )
     }
 
-    let imageWidth = Int(image.size.width.rounded())
-    let imageHeight = Int(image.size.height.rounded())
+    let imageWidth = image.width
+    let imageHeight = image.height
     guard imageWidth == fixture.matrix.width,
           imageHeight == fixture.matrix.height else {
         throw SmokeFailure.contract(
@@ -332,7 +333,14 @@ private func runSmoke() throws {
     let validPaletteCount = PaletteName.allCases.filter {
         PaletteStore.shared.stops(for: $0).count >= 2
     }.count
-    let expectedPalettes: [PaletteName] = [.blueViolet, .duskViolet, .ember, .gray]
+    let expectedPalettes: [PaletteName] = [
+        .blueViolet,
+        .duskViolet,
+        .ember,
+        .gray,
+        .gwyddion,
+        .coolwarm,
+    ]
     guard Set(PaletteName.allCases) == Set(expectedPalettes),
           validPaletteCount == expectedPalettes.count else {
         throw SmokeFailure.contract(
@@ -342,14 +350,14 @@ private func runSmoke() throws {
         )
     }
 
-    // Exercise PNG export for user-selected STM palettes. The canonical
+    // Exercise PNG export for user-selected color palettes. The canonical
     // sample's first image can be an AFM channel and therefore render only gray.
     let paletteRamp = Matrix(
         width: 257,
         height: 1,
         values: (0...256).map { Float($0) / 256 }
     )
-    for palette in [PaletteName.blueViolet, .duskViolet, .ember] {
+    for palette in [PaletteName.blueViolet, .duskViolet, .ember, .gwyddion, .coolwarm] {
         let options = RenderOptions(
             channel: "Z",
             direction: .fwd,
@@ -359,12 +367,44 @@ private func runSmoke() throws {
             vmax: 1
         )
         let png = try SXMRenderer.pngData(matrix: paletteRamp, options: options)
-        guard let bitmap = NSBitmapImageRep(data: png),
-              bitmap.pixelsWide == paletteRamp.width,
-              bitmap.pixelsHigh == paletteRamp.height,
-              let low = bitmap.colorAt(x: 0, y: 0),
-              let high = bitmap.colorAt(x: paletteRamp.width - 1, y: 0),
-              low != high else {
+        guard let source = CGImageSourceCreateWithData(png as CFData, nil),
+              let decoded = CGImageSourceCreateImageAtIndex(source, 0, nil),
+              decoded.width == paletteRamp.width,
+              decoded.height == paletteRamp.height,
+              decoded.colorSpace?.name == CGColorSpace.sRGB,
+              let colorSpace = CGColorSpace(name: CGColorSpace.sRGB),
+              let context = CGContext(
+                  data: nil,
+                  width: decoded.width,
+                  height: decoded.height,
+                  bitsPerComponent: 8,
+                  bytesPerRow: decoded.width * 4,
+                  space: colorSpace,
+                  bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+              ) else {
+            throw SmokeFailure.contract(
+                "Palette \(palette.rawValue) did not produce a valid PNG gradient."
+            )
+        }
+        context.draw(
+            decoded,
+            in: CGRect(x: 0, y: 0, width: decoded.width, height: decoded.height)
+        )
+        guard let buffer = context.data else {
+            throw SmokeFailure.contract(
+                "Palette \(palette.rawValue) produced no readable PNG pixel buffer."
+            )
+        }
+        let bytes = buffer.assumingMemoryBound(to: UInt8.self)
+        let lastOffset = (decoded.width - 1) * 4
+        let low = (bytes[0], bytes[1], bytes[2], bytes[3])
+        let high = (
+            bytes[lastOffset],
+            bytes[lastOffset + 1],
+            bytes[lastOffset + 2],
+            bytes[lastOffset + 3]
+        )
+        guard low != high else {
             throw SmokeFailure.contract(
                 "Palette \(palette.rawValue) did not produce a valid PNG gradient."
             )
