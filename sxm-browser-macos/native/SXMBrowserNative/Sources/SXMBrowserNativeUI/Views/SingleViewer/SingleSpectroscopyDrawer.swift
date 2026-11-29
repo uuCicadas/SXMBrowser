@@ -4,7 +4,6 @@ import SXMBrowserCore
 import SwiftUI
 
 struct SingleSpectroscopyDrawer: View {
-    @Environment(\.colorScheme) private var colorScheme
     let model: AppModel
     @Binding var liveHeight: CGFloat
     @Binding var isResizing: Bool
@@ -53,12 +52,10 @@ struct SingleSpectroscopyDrawer: View {
             minHeight: isExpanded ? displayedHeight : 42,
             maxHeight: isExpanded ? displayedHeight : 42
         )
-        .background(
-            AppTheme.cardSurface(for: colorScheme)
-        )
+        .background(AppTheme.bgCard)
         .overlay(alignment: .top) {
             Rectangle()
-                .fill(AppTheme.separator.opacity(0.8))
+                .fill(AppTheme.borderSubtle)
                 .frame(height: 1)
         }
         .clipped()
@@ -68,13 +65,13 @@ struct SingleSpectroscopyDrawer: View {
     private var resizeHandle: some View {
         Rectangle()
             .fill(Color.clear)
-            .frame(height: 8)
+            .frame(height: AppTheme.Spacing.sm)
             .overlay {
                 Capsule()
                     .fill(
                         isResizing
-                            ? Color.accentColor.opacity(0.8)
-                            : Color.secondary.opacity(0.35)
+                            ? Color.accentColor.opacity(AppTheme.Opacity.emphasis)
+                            : AppTheme.borderStrong.opacity(AppTheme.Opacity.hoverBorder)
                     )
                     .frame(width: 42, height: 3)
             }
@@ -156,13 +153,15 @@ struct SingleSpectroscopyDrawer: View {
     private func drawerHeaderRow(
         compact: Bool
     ) -> some View {
-        HStack(spacing: 9) {
+        HStack(spacing: AppTheme.Spacing.sm) {
             Button {
                 model.setSingleSpectroscopyDrawerExpanded(
                     !isExpanded
                 )
             } label: {
                 Image(systemName: "chevron.right")
+                    .font(AppTheme.Typography.secondary.weight(.semibold))
+                    .foregroundStyle(AppTheme.textSecondary)
                     .rotationEffect(.degrees(isExpanded ? 90 : 0))
                     .frame(width: 18, height: 18)
             }
@@ -180,7 +179,12 @@ struct SingleSpectroscopyDrawer: View {
 
             if !compact {
                 Text("Spectroscopy")
-                    .font(.headline)
+                    .font(AppTheme.Typography.section)
+                    .foregroundStyle(AppTheme.textPrimary)
+            }
+
+            if let activeGroup = presentation.activeGroup {
+                drawerKindPill(activeGroup.group.kind.label)
             }
 
             if groups.count > 1 {
@@ -214,20 +218,24 @@ struct SingleSpectroscopyDrawer: View {
                 .pickerStyle(.menu)
                 .frame(maxWidth: compact ? 145 : 240)
                 .accessibilityLabel("Spectrum group")
-            } else if let activeGroup =
-                presentation.activeGroup {
-                Text(activeGroup.group.title)
-                    .font(.callout)
-                    .lineLimit(1)
-                    .truncationMode(.middle)
-                    .foregroundStyle(.secondary)
-                    .frame(maxWidth: compact ? 155 : nil)
+            } else if let activeGroup = presentation.activeGroup {
+                if activeGroup.group.title.caseInsensitiveCompare(
+                    activeGroup.group.kind.label
+                ) != .orderedSame {
+                    Text(activeGroup.group.title)
+                        .font(AppTheme.Typography.secondary)
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                        .foregroundStyle(AppTheme.textSecondary)
+                        .frame(maxWidth: compact ? 140 : nil)
+                }
             } else if compact {
                 Text("Spectroscopy")
-                    .font(.headline)
+                    .font(AppTheme.Typography.section)
+                    .foregroundStyle(AppTheme.textPrimary)
             }
 
-            Spacer(minLength: 8)
+            Spacer(minLength: AppTheme.Spacing.sm)
 
             if presentation.activeGroup != nil {
                 Text(
@@ -236,20 +244,41 @@ struct SingleSpectroscopyDrawer: View {
                             + "/\(presentation.totalCount)"
                         : presentation.visibleCountText
                 )
-                    .font(.caption.monospacedDigit())
-                    .foregroundStyle(.secondary)
-                    .padding(.horizontal, 8)
-                    .padding(.vertical, 3)
-                    .background(
-                        Capsule().fill(AppTheme.subtleFill)
-                    )
-                    .accessibilityLabel(
-                        presentation.visibleCountText
-                    )
+                .font(AppTheme.Typography.meta.monospacedDigit())
+                .foregroundStyle(AppTheme.textSecondary)
+                .padding(.horizontal, AppTheme.Spacing.sm)
+                .padding(.vertical, 3)
+                .background(
+                    Capsule().fill(AppTheme.bgRaised)
+                )
+                .overlay(
+                    Capsule().stroke(AppTheme.borderSubtle, lineWidth: 1)
+                )
+                .accessibilityLabel(
+                    presentation.visibleCountText
+                )
             }
         }
-        .padding(.horizontal, 12)
+        .padding(.horizontal, AppTheme.Spacing.md)
         .frame(maxWidth: .infinity, maxHeight: .infinity)
+    }
+
+    private func drawerKindPill(_ label: String) -> some View {
+        Text(label)
+            .font(AppTheme.Typography.meta.weight(.semibold))
+            .foregroundStyle(AppTheme.textSecondary)
+            .lineLimit(1)
+            .padding(.horizontal, AppTheme.Spacing.sm)
+            .padding(.vertical, 2)
+            .background(
+                AppTheme.Radius.shape(AppTheme.Radius.badge)
+                    .fill(AppTheme.bgRaised)
+            )
+            .overlay(
+                AppTheme.Radius.shape(AppTheme.Radius.badge)
+                    .stroke(AppTheme.borderSubtle, lineWidth: 1)
+            )
+            .accessibilityLabel("Spectroscopy kind: \(label)")
     }
 
     @ViewBuilder
@@ -276,10 +305,10 @@ struct SingleSpectroscopyDrawer: View {
         GeometryReader { proxy in
             if proxy.size.width >= 560 {
                 let legendWidth = min(
-                    CGFloat(220),
-                    max(CGFloat(190), proxy.size.width * 0.28)
+                    CGFloat(228),
+                    max(CGFloat(196), proxy.size.width * 0.28)
                 )
-                HStack(spacing: 10) {
+                HStack(spacing: AppTheme.Spacing.md) {
                     drawerPlot(activeGroup)
                         .frame(
                             maxWidth: .infinity,
@@ -293,8 +322,8 @@ struct SingleSpectroscopyDrawer: View {
                     .equatable()
                     .frame(width: legendWidth)
                 }
-                .padding(.horizontal, 12)
-                .padding(.bottom, 12)
+                .padding(.horizontal, AppTheme.Spacing.md)
+                .padding(.bottom, AppTheme.Spacing.md)
             } else {
                 ZStack(alignment: .topTrailing) {
                     drawerPlot(activeGroup)
@@ -314,7 +343,7 @@ struct SingleSpectroscopyDrawer: View {
                     }
                     .buttonStyle(.bordered)
                     .controlSize(.small)
-                    .padding(8)
+                    .padding(AppTheme.Spacing.sm)
                     .popover(
                         isPresented:
                             $isLegendPopoverPresented,
@@ -331,8 +360,8 @@ struct SingleSpectroscopyDrawer: View {
                         "Show spectrum curve legend"
                     )
                 }
-                .padding(.horizontal, 12)
-                .padding(.bottom, 12)
+                .padding(.horizontal, AppTheme.Spacing.md)
+                .padding(.bottom, AppTheme.Spacing.md)
             }
         }
     }
@@ -349,16 +378,11 @@ struct SingleSpectroscopyDrawer: View {
                     "Use the curve legend to show a spectrum "
                     + "and restore the plot."
             )
-            .background(
-                AppTheme.imageWell(for: colorScheme)
-            )
-            .clipShape(RoundedRectangle(cornerRadius: 7))
+            .background(AppTheme.bgRaised)
+            .clipShape(AppTheme.Radius.shape(AppTheme.Radius.control))
             .overlay {
-                RoundedRectangle(cornerRadius: 7)
-                    .stroke(
-                        AppTheme.tileBorder(for: colorScheme),
-                        lineWidth: 1
-                    )
+                AppTheme.Radius.shape(AppTheme.Radius.control)
+                    .stroke(AppTheme.borderSubtle, lineWidth: 1)
             }
         } else {
             let context = model.resolvedPlotContext(for: activeGroup)
@@ -371,19 +395,17 @@ struct SingleSpectroscopyDrawer: View {
                     model.singleSpectroscopyState
                         .focusedSpectrumID,
                 liveResizing: isResizing,
+                showsHoverCrosshair: true,
                 curveErrors: context.curveErrors
             )
             .id(
                 "\(activeGroup.renderID)|"
                     + "\(context.xColumn)|\(context.yColumn)"
             )
-            .clipShape(RoundedRectangle(cornerRadius: 7))
+            .clipShape(AppTheme.Radius.shape(AppTheme.Radius.control))
             .overlay {
-                RoundedRectangle(cornerRadius: 7)
-                    .stroke(
-                        AppTheme.tileBorder(for: colorScheme),
-                        lineWidth: 1
-                    )
+                AppTheme.Radius.shape(AppTheme.Radius.control)
+                    .stroke(AppTheme.borderSubtle, lineWidth: 1)
             }
             .help(
                 context.errorMessages.isEmpty
@@ -403,29 +425,30 @@ struct SingleSpectroscopyDrawer: View {
         title: String,
         message: String
     ) -> some View {
-        VStack(spacing: 7) {
+        VStack(spacing: AppTheme.Spacing.sm) {
             Image(systemName: icon)
                 .font(.title2)
-                .foregroundStyle(.secondary)
+                .foregroundStyle(AppTheme.textSecondary)
             Text(title)
-                .font(.callout.weight(.semibold))
+                .font(AppTheme.Typography.section)
+                .foregroundStyle(AppTheme.textPrimary)
             Text(message)
-                .font(.caption)
-                .foregroundStyle(.secondary)
+                .font(AppTheme.Typography.secondary)
+                .foregroundStyle(AppTheme.textSecondary)
                 .multilineTextAlignment(.center)
         }
-        .padding(18)
+        .padding(AppTheme.Spacing.lg)
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .accessibilityElement(children: .combine)
     }
 }
 
 struct SpectroscopyLegend: View, Equatable {
-    @Environment(\.colorScheme) private var colorScheme
     let model: AppModel
     let presentation: PresentedSpectroscopyGroup
     let focusedSpectrumID: SpectroscopyFile.ID?
     let canModifyVisibility: Bool
+    let displayIndexBySpectrumID: [SpectroscopyFile.ID: Int]
 
     init(
         model: AppModel,
@@ -435,45 +458,48 @@ struct SpectroscopyLegend: View, Equatable {
         self.presentation = presentation
         focusedSpectrumID = model.singleSpectroscopyState.focusedSpectrumID
         canModifyVisibility = model.canModifySpectrumVisibility
+        let groups = model.spectroscopy.spectrumGroupsByFileID[presentation.group.sxmID] ?? []
+        displayIndexBySpectrumID = SpectroscopyMarkerIndexing.indexMap(
+            forGroups: groups,
+            fallbackSpectra: presentation.allSpectra
+        )
     }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 7) {
+        VStack(alignment: .leading, spacing: AppTheme.Spacing.sm) {
             HStack {
                 Text("Curves")
-                    .font(.callout.weight(.semibold))
+                    .font(AppTheme.Typography.section)
+                    .foregroundStyle(AppTheme.textPrimary)
                 Spacer()
                 Text(
                     "\(presentation.visibleSpectra.count)"
                         + "/\(presentation.allSpectra.count)"
                 )
-                .font(.caption.monospacedDigit())
-                .foregroundStyle(.secondary)
+                .font(AppTheme.Typography.meta.monospacedDigit())
+                .foregroundStyle(AppTheme.textSecondary)
             }
 
             ScrollView {
-                LazyVStack(spacing: 3) {
-                    ForEach(presentation.allSpectra) {
-                        spectrum in
+                LazyVStack(spacing: AppTheme.Spacing.xs) {
+                    ForEach(presentation.allSpectra) { spectrum in
                         SpectroscopyLegendRow(
                             model: model,
-                            spectrum: spectrum
+                            spectrum: spectrum,
+                            displayIndex: displayIndexBySpectrumID[spectrum.id]
                         )
                     }
                 }
             }
         }
-        .padding(9)
+        .padding(AppTheme.Spacing.sm)
         .background(
-            RoundedRectangle(cornerRadius: 7)
-                .fill(AppTheme.elevatedCard(for: colorScheme))
+            AppTheme.Radius.shape(AppTheme.Radius.control)
+                .fill(AppTheme.bgRaised)
         )
         .overlay {
-            RoundedRectangle(cornerRadius: 7)
-                .stroke(
-                    AppTheme.hairlineBorder(for: colorScheme),
-                    lineWidth: 1
-                )
+            AppTheme.Radius.shape(AppTheme.Radius.control)
+                .stroke(AppTheme.borderSubtle, lineWidth: 1)
         }
         .accessibilityElement(children: .contain)
         .accessibilityLabel("Spectrum curve legend")
@@ -488,12 +514,15 @@ struct SpectroscopyLegend: View, Equatable {
                 == rhs.presentation.visibleSpectra.map(\.id)
             && lhs.focusedSpectrumID == rhs.focusedSpectrumID
             && lhs.canModifyVisibility == rhs.canModifyVisibility
+            && lhs.displayIndexBySpectrumID == rhs.displayIndexBySpectrumID
     }
 }
 
 private struct SpectroscopyLegendRow: View {
+    @Environment(\.colorScheme) private var colorScheme
     let model: AppModel
     let spectrum: SpectroscopyFile
+    let displayIndex: Int?
 
     private var isVisible: Bool {
         model.isSpectrumVisible(spectrum)
@@ -504,8 +533,15 @@ private struct SpectroscopyLegendRow: View {
             == spectrum.id
     }
 
+    private var visualStyle: SpectrumVisualStyle {
+        spectrumVisualStyle(for: spectrum)
+    }
+
     var body: some View {
-        HStack(spacing: 7) {
+        let badgeColor = spectrumColor(visualStyle, for: colorScheme)
+        let badgeForeground = spectrumContrastForeground(visualStyle, for: colorScheme)
+
+        HStack(spacing: AppTheme.Spacing.sm) {
             Toggle(
                 "Show \(spectrum.filename)",
                 isOn: Binding(
@@ -526,30 +562,53 @@ private struct SpectroscopyLegendRow: View {
             Button {
                 model.focusSingleSpectrum(spectrum)
             } label: {
-                HStack(spacing: 7) {
-                    SpectrumStyleGlyph(spectrum: spectrum)
-                        .opacity(isVisible ? 1 : 0.72)
+                HStack(spacing: AppTheme.Spacing.xs) {
+                    if let displayIndex {
+                        Text("\(displayIndex)")
+                            .font(.system(size: 9.5, weight: .bold).monospacedDigit())
+                            .foregroundStyle(badgeForeground)
+                            .minimumScaleFactor(0.65)
+                            .lineLimit(1)
+                            .frame(width: 16, height: 16)
+                            .background(Circle().fill(badgeColor))
+                            .opacity(
+                                isVisible
+                                    ? 1.0
+                                    : AppTheme.Opacity.stalePlaceholder
+                            )
+                    }
+
+                    SpectrumStyleGlyph(
+                        spectrum: spectrum,
+                        width: 18,
+                        lineWidth: 2.0
+                    )
+                    .opacity(
+                        isVisible
+                            ? 1.0
+                            : AppTheme.Opacity.stalePlaceholder
+                    )
 
                     Text(spectrum.filename)
-                        .font(.system(size: 11))
+                        .font(AppTheme.Typography.meta)
                         .lineLimit(1)
                         .truncationMode(.middle)
                         .foregroundStyle(
                             isVisible
-                                ? Color.primary
-                                : Color.secondary
+                                ? AppTheme.textPrimary
+                                : AppTheme.textSecondary
                         )
 
                     Spacer(minLength: 0)
 
                     if isFocused {
                         Image(systemName: "scope")
-                            .font(.caption)
+                            .font(AppTheme.Typography.meta)
                             .foregroundStyle(Color.accentColor)
                     } else if !isVisible {
                         Image(systemName: "eye.slash")
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
+                            .font(AppTheme.Typography.meta)
+                            .foregroundStyle(AppTheme.textSecondary)
                     }
                 }
                 .contentShape(Rectangle())
@@ -559,41 +618,38 @@ private struct SpectroscopyLegendRow: View {
             .accessibilityLabel(spectrum.filename)
             .accessibilityValue(
                 [
-                    spectrumStyleDescription(
-                        for: spectrum
-                    ),
+                    displayIndex.map { "Marker \($0)" },
+                    spectrumStyleDescription(for: spectrum),
                     isVisible ? "Visible" : "Hidden",
                     isFocused ? "Focused" : "Not focused",
-                ].joined(separator: ", ")
+                ]
+                .compactMap { $0 }
+                .joined(separator: ", ")
             )
             .accessibilityAddTraits(
                 isFocused ? .isSelected : []
             )
         }
-        .padding(.horizontal, 7)
-        .padding(.vertical, 5)
+        .padding(.horizontal, AppTheme.Spacing.sm)
+        .padding(.vertical, AppTheme.Spacing.xs)
         .background(
-            RoundedRectangle(cornerRadius: 5)
-                .fill(
-                    isFocused
-                        ? Color.accentColor.opacity(0.14)
-                        : Color.clear
-                )
+            AppTheme.Radius.shape(AppTheme.Radius.control)
+                .fill(isFocused ? AppTheme.bgSelected : Color.clear)
         )
         .overlay {
-            RoundedRectangle(cornerRadius: 5)
+            AppTheme.Radius.shape(AppTheme.Radius.control)
                 .stroke(
                     isFocused
-                        ? Color.accentColor.opacity(0.55)
+                        ? Color.accentColor.opacity(AppTheme.Opacity.focusHalo)
                         : Color.clear,
                     lineWidth: 1
                 )
         }
         .help(
             isVisible
-                ? "\(spectrum.filename) — Click to focus"
+                ? (displayIndex.map { "#\($0) · \(spectrum.filename) — Click to focus" }
+                    ?? "\(spectrum.filename) — Click to focus")
                 : "\(spectrum.filename) — Show to focus"
         )
     }
 }
-
