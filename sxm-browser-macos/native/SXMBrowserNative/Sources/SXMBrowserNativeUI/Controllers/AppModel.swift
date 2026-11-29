@@ -232,8 +232,12 @@ public final class AppModel {
     public var spectrumAxisRestoreIssues: [SpectrumAxisPreferenceRestoreIssue] { get { spectroscopy.spectrumAxisRestoreIssues } set { spectroscopy.spectrumAxisRestoreIssues = newValue } }
     internal var manualAssociationProjection: ManualSpectrumAssociationProjection? { get { spectroscopy.manualAssociationProjection } set { spectroscopy.manualAssociationProjection = newValue } }
 
-    public var confirmDeletion: @MainActor ([SXMMetadata]) -> Bool { get { tagAndDeletion.confirmDeletion } set { tagAndDeletion.confirmDeletion = newValue } }
-    public var trashFile: @Sendable (URL) throws -> Void { get { tagAndDeletion.trashFile } set { tagAndDeletion.trashFile = newValue } }
+    public var confirmDeletion: @MainActor ([SXMMetadata]) async -> Bool { get { tagAndDeletion.confirmDeletion } set { tagAndDeletion.confirmDeletion = newValue } }
+    public var trashFile: @Sendable (URL) throws -> Void {
+        get { let fn = tagAndDeletion.trashFile; return { url in _ = try fn(url) } }
+        set { tagAndDeletion.trashFile = { url in try newValue(url); return nil } }
+    }
+    public var trashFileReturningURL: @Sendable (URL) throws -> URL? { get { tagAndDeletion.trashFile } set { tagAndDeletion.trashFile = newValue } }
     public var presentDeletionResultAlert: @MainActor ([String], [String]) -> Void { get { tagAndDeletion.presentDeletionResultAlert } set { tagAndDeletion.presentDeletionResultAlert = newValue } }
 
     // MARK: - Derived State
@@ -255,6 +259,7 @@ public final class AppModel {
     public var selectedChannelInfo: SXMChannel? { viewer.selectedChannelInfo(for: selectedFile) }
 
     public var isLoading: Bool { dataset.isLoading }
+    public var watchState: DatasetWatchState { dataset.watchState }
     public var isMetadataBusy: Bool { dataset.isMetadataBusy }
     public var canDeleteSelection: Bool { !selectedFiles.isEmpty && !isMetadataBusy }
     public var canModifyTags: Bool { dataset.canModifyTags }
@@ -436,8 +441,14 @@ public final class AppModel {
     }
 
     public func bindHostWindow(_ window: NSWindow?) {
+        if let previous = hostWindow, previous !== window {
+            previous.undoManager?.removeAllActions()
+        }
         hostWindow = window
         dataset.hostWindow = window
+        if window != nil {
+            tagAndDeletion.clearAutoInstalledHeadlessUndoHookIfNeeded()
+        }
         updateFirstResponder(window?.firstResponder)
     }
 

@@ -4,21 +4,75 @@ import Observation
 import SXMBrowserAppCore
 import SXMBrowserCore
 
+public struct DeletedFileUndoSnapshot: Sendable {
+    public let file: SXMMetadata
+    public let originalURL: URL
+    public let trashedURL: URL
+    public let relativePath: DatasetRelativePath?
+    public let memberTagIDs: [UUID]
+    public let manualAssociations: [DatasetManualAssociationV1]
+    public let spectrumAxisPreferences: [SpectrumAxisPreferenceV1]
+
+    public init(
+        file: SXMMetadata,
+        originalURL: URL,
+        trashedURL: URL,
+        relativePath: DatasetRelativePath?,
+        memberTagIDs: [UUID],
+        manualAssociations: [DatasetManualAssociationV1],
+        spectrumAxisPreferences: [SpectrumAxisPreferenceV1]
+    ) {
+        self.file = file
+        self.originalURL = originalURL
+        self.trashedURL = trashedURL
+        self.relativePath = relativePath
+        self.memberTagIDs = memberTagIDs
+        self.manualAssociations = manualAssociations
+        self.spectrumAxisPreferences = spectrumAxisPreferences
+    }
+}
+
+@MainActor
+private final class DeletionHistoryBatch {
+    let expectedSessionID: UUID?
+    let historyGeneration: UInt64
+    var snapshots: [DeletedFileUndoSnapshot]
+
+    init(
+        expectedSessionID: UUID?,
+        historyGeneration: UInt64,
+        snapshots: [DeletedFileUndoSnapshot]
+    ) {
+        self.expectedSessionID = expectedSessionID
+        self.historyGeneration = historyGeneration
+        self.snapshots = snapshots
+    }
+}
+
 @Observable
 @MainActor
 public final class TagAndDeletionController {
     @ObservationIgnored internal var activeDeleteOperationID: UUID?
-    @ObservationIgnored public var confirmDeletion: @MainActor ([SXMMetadata]) -> Bool = { targets in
-        TagAndDeletionController.runDeletionConfirmationAlert(for: targets)
+    @ObservationIgnored public var confirmDeletion: @MainActor ([SXMMetadata]) async -> Bool = { targets in
+        await TagAndDeletionController.runDeletionConfirmationAlert(for: targets)
     }
-    @ObservationIgnored public var trashFile: @Sendable (URL) throws -> Void = { url in
-        try FileManager.default.trashItem(at: url, resultingItemURL: nil)
+    @ObservationIgnored public var trashFile: @Sendable (URL) throws -> URL? = { url in
+        var trashedURL: NSURL?
+        try FileManager.default.trashItem(at: url, resultingItemURL: &trashedURL)
+        return trashedURL as URL?
     }
     @ObservationIgnored public var presentDeletionResultAlert: @MainActor ([String], [String]) -> Void = { trashedNames, failedNames in
         TagAndDeletionController.runDeletionResultAlert(
             trashedNames: trashedNames,
             failedNames: failedNames
         )
+    }
+    @ObservationIgnored public var fallbackUndoManager = UndoManager()
+    @ObservationIgnored private var undoHistoryGeneration: UInt64 = 0
+    @ObservationIgnored private var installedHeadlessUndoHook = false
+
+    public var activeUndoManager: UndoManager? {
+        dataset.hostWindow?.undoManager ?? fallbackUndoManager
     }
 
     @ObservationIgnored private let dataset: DatasetSessionController
@@ -42,6 +96,34 @@ public final class TagAndDeletionController {
         self.spectroscopy = spectroscopy
         self.thumbnails = thumbnails
         self.curvePipeline = curvePipeline
+        self.confirmDeletion = { [weak dataset] targets in
+            await TagAndDeletionController.runDeletionConfirmationAlert(
+                for: targets,
+                hostWindow: dataset?.hostWindow
+            )
+        }
+        self.presentDeletionResultAlert = { [weak dataset] trashedNames, failedNames in
+            TagAndDeletionController.runDeletionResultAlert(
+                trashedNames: trashedNames,
+                failedNames: failedNames,
+                hostWindow: dataset?.hostWindow
+            )
+        }
+    }
+
+    internal func clearUndoHistory() {
+        undoHistoryGeneration &+= 1
+        fallbackUndoManager.removeAllActions()
+        if installedHeadlessUndoHook {
+            dataset.onUndoLastDeletionRequested = nil
+            installedHeadlessUndoHook = false
+        }
+    }
+
+    internal func clearAutoInstalledHeadlessUndoHookIfNeeded() {
+        guard installedHeadlessUndoHook else { return }
+        dataset.onUndoLastDeletionRequested = nil
+        installedHeadlessUndoHook = false
     }
 
     // MARK: - Sidebar & Tag Context Actions
@@ -329,6 +411,7 @@ public final class TagAndDeletionController {
             )
             return
         }
+        let expectedSessionID = dataset.currentSessionID
         let alert = NSAlert()
         alert.messageText = file == nil ? "Create Tag" : "Create and Add Tag"
         alert.informativeText = "Enter a tag name."
@@ -338,31 +421,46 @@ public final class TagAndDeletionController {
         let field = NSTextField(frame: NSRect(x: 0, y: 0, width: 240, height: 24))
         field.placeholderString = "Tag name"
         alert.accessoryView = field
+        alert.window.initialFirstResponder = field
 
-        guard alert.runModal() == .alertFirstButtonReturn else { return }
-        let name = normalizedTagName(field.stringValue)
-        guard !name.isEmpty else {
-            dataset.reportValidationRejection(
-                title: "Invalid tag name",
-                message: "Enter a non-empty tag name.",
-                severity: .warning
-            )
-            return
-        }
-
-        if let file {
-            let targetFiles = selection.contextFiles(containing: file, tagContext: tagContext)
-            guard !targetFiles.isEmpty else {
-                dataset.reportValidationRejection(
-                    title: "Tag context unavailable",
-                    message: "The tag context is no longer available.",
+        Self.presentAlert(alert, for: dataset.hostWindow) { [weak self] response in
+            guard let self,
+                  response == .alertFirstButtonReturn,
+                  self.dataset.currentSessionID == expectedSessionID else {
+                return
+            }
+            guard self.dataset.canModifyTags else {
+                self.dataset.reportValidationRejection(
+                    title: "Tag metadata unavailable",
+                    message: DatasetSessionController.metadataUnavailableForTagChangesMessage,
                     severity: .warning
                 )
                 return
             }
-            createTag(named: name, adding: targetFiles)
-        } else {
-            createTag(named: name, adding: [])
+            let name = self.normalizedTagName(field.stringValue)
+            guard !name.isEmpty else {
+                self.dataset.reportValidationRejection(
+                    title: "Invalid tag name",
+                    message: "Enter a non-empty tag name.",
+                    severity: .warning
+                )
+                return
+            }
+
+            if let file {
+                let targetFiles = self.selection.contextFiles(containing: file, tagContext: tagContext)
+                guard !targetFiles.isEmpty else {
+                    self.dataset.reportValidationRejection(
+                        title: "Tag context unavailable",
+                        message: "The tag context is no longer available.",
+                        severity: .warning
+                    )
+                    return
+                }
+                self.createTag(named: name, adding: targetFiles)
+            } else {
+                self.createTag(named: name, adding: [])
+            }
         }
     }
 
@@ -377,6 +475,7 @@ public final class TagAndDeletionController {
             return
         }
 
+        let expectedSessionID = dataset.currentSessionID
         let alert = NSAlert()
         alert.messageText = "Rename Tag"
         alert.informativeText = "Enter a new name for \(tag.name)."
@@ -387,9 +486,24 @@ public final class TagAndDeletionController {
         field.stringValue = tag.name
         field.placeholderString = "Tag name"
         alert.accessoryView = field
+        alert.window.initialFirstResponder = field
 
-        guard alert.runModal() == .alertFirstButtonReturn else { return }
-        renameTag(id: tagID, to: field.stringValue)
+        Self.presentAlert(alert, for: dataset.hostWindow) { [weak self] response in
+            guard let self,
+                  response == .alertFirstButtonReturn,
+                  self.dataset.currentSessionID == expectedSessionID else {
+                return
+            }
+            guard self.dataset.canModifyTags else {
+                self.dataset.reportValidationRejection(
+                    title: "Tag metadata unavailable",
+                    message: DatasetSessionController.metadataUnavailableForTagChangesMessage,
+                    severity: .warning
+                )
+                return
+            }
+            self.renameTag(id: tagID, to: field.stringValue)
+        }
     }
 
     public func renameTag(id tagID: UUID, to name: String) {
@@ -418,38 +532,46 @@ public final class TagAndDeletionController {
             return
         }
 
+        let expectedSessionID = dataset.currentSessionID
         let alert = NSAlert()
         alert.messageText = "Delete Tag “\(tag.name)”?"
         alert.informativeText = "This only deletes the tag. No files will be deleted."
         alert.alertStyle = .warning
-        alert.addButton(withTitle: "Delete")
+        let deleteButton = alert.addButton(withTitle: "Delete")
+        deleteButton.hasDestructiveAction = true
         alert.addButton(withTitle: "Cancel")
-        guard alert.runModal() == .alertFirstButtonReturn else { return }
 
-        guard dataset.canModifyTags,
-              let currentTag = dataset.tags.first(where: { $0.id == tagID }) else {
-            dataset.reportValidationRejection(
-                title: "Tag metadata unavailable",
-                message: DatasetSessionController.metadataUnavailableForTagChangesMessage,
-                severity: .warning
-            )
-            return
-        }
-        let activeTagResolution: MissingActiveTagResolution =
-            dataset.activeTagID == tagID
-            ? .preferred(
-                TagPresentationProjection.successorTagID(
-                    afterDeleting: tagID,
-                    from: dataset.tags
+        Self.presentAlert(alert, for: dataset.hostWindow) { [weak self] response in
+            guard let self,
+                  response == .alertFirstButtonReturn,
+                  self.dataset.currentSessionID == expectedSessionID else {
+                return
+            }
+            guard self.dataset.canModifyTags,
+                  let currentTag = self.dataset.tags.first(where: { $0.id == tagID }) else {
+                self.dataset.reportValidationRejection(
+                    title: "Tag metadata unavailable",
+                    message: DatasetSessionController.metadataUnavailableForTagChangesMessage,
+                    severity: .warning
                 )
-            )
-            : .firstAvailable
-        performTagMutation(
-            activeTagResolution: activeTagResolution,
-            successMessage: "Deleted tag \(currentTag.name)."
-        ) { record in
-            guard record.deleteTag(id: tagID) != nil else {
-                throw DatasetMetadataValidationError.tagNotFound(tagID)
+                return
+            }
+            let activeTagResolution: MissingActiveTagResolution =
+                self.dataset.activeTagID == tagID
+                ? .preferred(
+                    TagPresentationProjection.successorTagID(
+                        afterDeleting: tagID,
+                        from: self.dataset.tags
+                    )
+                )
+                : .firstAvailable
+            self.performTagMutation(
+                activeTagResolution: activeTagResolution,
+                successMessage: "Deleted tag \(currentTag.name)."
+            ) { record in
+                guard record.deleteTag(id: tagID) != nil else {
+                    throw DatasetMetadataValidationError.tagNotFound(tagID)
+                }
             }
         }
     }
@@ -601,7 +723,9 @@ public final class TagAndDeletionController {
             return
         }
 
-        guard confirmDeletion(targets) else { return }
+        let expectedSessionID = dataset.currentSessionID
+        guard await confirmDeletion(targets) else { return }
+        guard dataset.currentSessionID == expectedSessionID else { return }
         guard !dataset.isMetadataBusy else {
             dataset.reportValidationRejection(
                 title: "Operation in progress",
@@ -611,10 +735,88 @@ public final class TagAndDeletionController {
             return
         }
 
-        let expectedSessionID = dataset.currentSessionID
         let operationID = UUID()
         activeDeleteOperationID = operationID
         dataset.isDeletingFiles = true
+        let suppressionTokens = dataset.beginSuppressingWatcher(for: targets.map(\.path))
+        await trashFilesAndReconcile(
+            targets: targets,
+            expectedSessionID: expectedSessionID,
+            operationID: operationID,
+            suppressionTokens: suppressionTokens,
+            existingBatch: nil,
+            undoManager: activeUndoManager
+        )
+    }
+
+    private struct PreDeleteMetadataSnapshot {
+        let file: SXMMetadata
+        let originalURL: URL
+        let relativePath: DatasetRelativePath?
+        let memberTagIDs: [UUID]
+        let manualAssociations: [DatasetManualAssociationV1]
+        let spectrumAxisPreferences: [SpectrumAxisPreferenceV1]
+    }
+
+    private struct TrashExecutionOutcome: Sendable {
+        let trashedItems: [(id: SXMMetadata.ID, path: URL, filename: String, trashedURL: URL?)]
+        let failedNames: [String]
+    }
+
+    private func capturePreDeleteSnapshots(for targets: [SXMMetadata]) -> [SXMMetadata.ID: PreDeleteMetadataSnapshot] {
+        let session = dataset.activeDatasetSession
+        let record = session?.verifiedRecord
+        var map: [SXMMetadata.ID: PreDeleteMetadataSnapshot] = Dictionary(minimumCapacity: targets.count)
+        for file in targets {
+            let relPath = session?.pathIndex.sxmPath(for: file.id)
+            let memberTagIDs: [UUID]
+            let manualAssociations: [DatasetManualAssociationV1]
+            let axisPreferences: [SpectrumAxisPreferenceV1]
+            if let relPath, let record {
+                memberTagIDs = record.tags.filter { $0.sxmPaths.contains(relPath) }.map(\.id)
+                manualAssociations = record.manualAssociations.filter { $0.sxmPath == relPath }
+                axisPreferences = record.spectrumAxisPreferences.filter { $0.key.sxmPath == relPath }
+            } else {
+                memberTagIDs = []
+                manualAssociations = []
+                axisPreferences = []
+            }
+            map[file.id] = PreDeleteMetadataSnapshot(
+                file: file,
+                originalURL: file.path,
+                relativePath: relPath,
+                memberTagIDs: memberTagIDs,
+                manualAssociations: manualAssociations,
+                spectrumAxisPreferences: axisPreferences
+            )
+        }
+        return map
+    }
+
+    private func finishDeleteOperation(
+        id operationID: UUID,
+        suppressionTokens: [String: UUID]
+    ) {
+        if activeDeleteOperationID == operationID {
+            activeDeleteOperationID = nil
+            dataset.isDeletingFiles = false
+        }
+        dataset.endSuppressingWatcher(tokens: suppressionTokens)
+    }
+
+    private func trashFilesAndReconcile(
+        targets: [SXMMetadata],
+        expectedSessionID: UUID?,
+        operationID: UUID,
+        suppressionTokens: [String: UUID],
+        existingBatch: DeletionHistoryBatch?,
+        undoManager: UndoManager?
+    ) async {
+        defer {
+            finishDeleteOperation(id: operationID, suppressionTokens: suppressionTokens)
+        }
+
+        let preSnapshots = capturePreDeleteSnapshots(for: targets)
         dataset.status = targets.count == 1
             ? "Moving 1 file to Trash..."
             : "Moving \(targets.count) files to Trash..."
@@ -622,48 +824,41 @@ public final class TagAndDeletionController {
         let workItems = targets.map { (id: $0.id, path: $0.path, filename: $0.filename) }
         let trash = trashFile
         let outcome = await Task.detached(priority: .userInitiated) {
-            var trashedIDs: Set<SXMMetadata.ID> = []
-            var trashedPaths: [URL] = []
-            var trashedNames: [String] = []
+            var trashedItems: [(id: SXMMetadata.ID, path: URL, filename: String, trashedURL: URL?)] = []
             var failedNames: [String] = []
             for item in workItems {
                 do {
-                    try trash(item.path)
-                    trashedIDs.insert(item.id)
-                    trashedPaths.append(item.path)
-                    trashedNames.append(item.filename)
+                    let trashedURL = try trash(item.path)
+                    trashedItems.append((id: item.id, path: item.path, filename: item.filename, trashedURL: trashedURL))
                 } catch {
                     failedNames.append(item.filename)
                 }
             }
-            return (
-                trashedIDs: trashedIDs,
-                trashedPaths: trashedPaths,
-                trashedNames: trashedNames,
-                failedNames: failedNames
-            )
+            return TrashExecutionOutcome(trashedItems: trashedItems, failedNames: failedNames)
         }.value
 
-        if activeDeleteOperationID == operationID {
-            activeDeleteOperationID = nil
-            dataset.isDeletingFiles = false
-        }
         guard dataset.currentSessionID == expectedSessionID else {
             return
         }
 
-        for path in outcome.trashedPaths {
+        let trashedIDs = Set(outcome.trashedItems.map(\.id))
+        let trashedPaths = outcome.trashedItems.map(\.path)
+        let trashedNames = outcome.trashedItems.map(\.filename)
+
+        for path in trashedPaths {
             removeCachedData(for: path, clearThumbnails: false)
         }
-        if !outcome.trashedPaths.isEmpty {
+        if !trashedPaths.isEmpty {
+            dataset.removeKnownFileSizes(for: trashedPaths)
             thumbnails.invalidate(
-                standardizedPaths: outcome.trashedPaths.map {
+                standardizedPaths: trashedPaths.map {
                     $0.standardizedFileURL.path
                 }
             )
         }
 
-        guard !outcome.trashedIDs.isEmpty else {
+        guard !trashedIDs.isEmpty else {
+            existingBatch?.snapshots = []
             dataset.status = outcome.failedNames.isEmpty
                 ? "No files deleted."
                 : "Could not delete \(outcome.failedNames.count) files."
@@ -681,15 +876,41 @@ public final class TagAndDeletionController {
             return
         }
 
+        let undoSnapshots: [DeletedFileUndoSnapshot] = outcome.trashedItems.compactMap { item in
+            guard let trashedURL = item.trashedURL,
+                  let preSnapshot = preSnapshots[item.id] else {
+                return nil
+            }
+            return DeletedFileUndoSnapshot(
+                file: preSnapshot.file,
+                originalURL: preSnapshot.originalURL,
+                trashedURL: trashedURL,
+                relativePath: preSnapshot.relativePath,
+                memberTagIDs: preSnapshot.memberTagIDs,
+                manualAssociations: preSnapshot.manualAssociations,
+                spectrumAxisPreferences: preSnapshot.spectrumAxisPreferences
+            )
+        }
+
         let oldVisibleIDs = selection.visibleIDs
-        dataset.files.removeAll { outcome.trashedIDs.contains($0.id) }
+        let deletedFiles = targets.filter { trashedIDs.contains($0.id) }
+        dataset.files.removeAll { trashedIDs.contains($0.id) }
         dataset.datasetInventoryRevisionID = UUID()
-        removeTags(forDeletedFiles: targets.filter { outcome.trashedIDs.contains($0.id) })
+
+        await cleanupMetadataAfterDeletion(
+            deletedFiles: deletedFiles,
+            expectedSessionID: expectedSessionID
+        )
+        guard dataset.currentSessionID == expectedSessionID else {
+            return
+        }
+
         spectroscopy.restoreManualSpectrumAssociations()
         spectroscopy.rebuildSpectrumGroups()
+
         var updatedSelection = selection.selection
         updatedSelection.reconcileAfterRemoval(
-            removedIDs: outcome.trashedIDs,
+            removedIDs: trashedIDs,
             oldVisibleIDs: oldVisibleIDs,
             newVisibleIDs: selection.visibleIDs
         )
@@ -699,9 +920,32 @@ public final class TagAndDeletionController {
             trigger: .programmatic
         )
 
-        let deletedText = outcome.trashedIDs.count == 1
+        let undoable: Bool
+        if let existingBatch {
+            existingBatch.snapshots = undoSnapshots
+            undoable = !undoSnapshots.isEmpty && undoManager != nil
+        } else if !undoSnapshots.isEmpty, let undoManager {
+            let batch = DeletionHistoryBatch(
+                expectedSessionID: expectedSessionID,
+                historyGeneration: undoHistoryGeneration,
+                snapshots: undoSnapshots
+            )
+            registerUndo(for: batch, on: undoManager)
+            undoable = true
+        } else {
+            undoable = false
+        }
+
+        if undoable, dataset.hostWindow == nil, dataset.onUndoLastDeletionRequested == nil {
+            dataset.onUndoLastDeletionRequested = { [weak self] in
+                self?.activeUndoManager?.undo()
+            }
+            installedHeadlessUndoHook = true
+        }
+
+        let deletedText = trashedIDs.count == 1
             ? "Moved 1 file to Trash."
-            : "Moved \(outcome.trashedIDs.count) files to Trash."
+            : "Moved \(trashedIDs.count) files to Trash."
         dataset.status = outcome.failedNames.isEmpty
             ? deletedText
             : "\(deletedText) Could not delete \(outcome.failedNames.count)."
@@ -709,18 +953,431 @@ public final class TagAndDeletionController {
             dataset.presentToast(
                 title: "Moved to Trash",
                 message:
-                    "\(outcome.trashedIDs.count) file"
-                    + (outcome.trashedIDs.count == 1 ? "" : "s")
+                    "\(trashedIDs.count) file"
+                    + (trashedIDs.count == 1 ? "" : "s"),
+                actions: undoable ? [.undoLastDeletion] : []
             )
         } else {
             _ = dataset.presentBanner(
                 title: "Some files could not be moved to Trash",
                 message:
-                    "\(outcome.trashedIDs.count) succeeded; "
+                    "\(trashedIDs.count) succeeded; "
                     + "\(outcome.failedNames.count) failed.",
                 severity: .warning
             )
-            presentDeletionResultAlert(outcome.trashedNames, outcome.failedNames)
+            presentDeletionResultAlert(trashedNames, outcome.failedNames)
+        }
+    }
+
+    private func registerUndo(
+        for batch: DeletionHistoryBatch,
+        on undoManager: UndoManager
+    ) {
+        undoManager.registerUndo(withTarget: self) { controller in
+            MainActor.assumeIsolated {
+                controller.handleUndo(batch: batch, on: undoManager)
+            }
+        }
+        undoManager.setActionName(
+            batch.snapshots.count == 1
+                ? "Move “\(batch.snapshots[0].file.filename)” to Trash"
+                : "Move \(batch.snapshots.count) Files to Trash"
+        )
+    }
+
+    private func registerRedo(
+        for batch: DeletionHistoryBatch,
+        on undoManager: UndoManager
+    ) {
+        undoManager.registerUndo(withTarget: self) { controller in
+            MainActor.assumeIsolated {
+                controller.handleRedo(batch: batch, on: undoManager)
+            }
+        }
+        undoManager.setActionName(
+            batch.snapshots.count == 1
+                ? "Move “\(batch.snapshots[0].file.filename)” to Trash"
+                : "Move \(batch.snapshots.count) Files to Trash"
+        )
+    }
+
+    private func handleUndo(
+        batch: DeletionHistoryBatch,
+        on undoManager: UndoManager
+    ) {
+        guard undoHistoryGeneration == batch.historyGeneration,
+              dataset.currentSessionID == batch.expectedSessionID,
+              !batch.snapshots.isEmpty else {
+            return
+        }
+        guard !dataset.isMetadataBusy else {
+            registerUndo(for: batch, on: undoManager)
+            dataset.reportValidationRejection(
+                title: "Operation in progress",
+                message: "Wait for the current metadata operation before undoing deletion.",
+                severity: .warning
+            )
+            return
+        }
+
+        registerRedo(for: batch, on: undoManager)
+
+        let operationID = UUID()
+        activeDeleteOperationID = operationID
+        dataset.isDeletingFiles = true
+        let suppressionTokens = dataset.beginSuppressingWatcher(
+            for: batch.snapshots.map(\.originalURL)
+        )
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            await self.executeUndo(
+                batch: batch,
+                operationID: operationID,
+                suppressionTokens: suppressionTokens
+            )
+        }
+    }
+
+    private func handleRedo(
+        batch: DeletionHistoryBatch,
+        on undoManager: UndoManager
+    ) {
+        guard undoHistoryGeneration == batch.historyGeneration,
+              dataset.currentSessionID == batch.expectedSessionID,
+              !batch.snapshots.isEmpty else {
+            return
+        }
+        guard !dataset.isMetadataBusy else {
+            registerRedo(for: batch, on: undoManager)
+            dataset.reportValidationRejection(
+                title: "Operation in progress",
+                message: "Wait for the current metadata operation before redoing deletion.",
+                severity: .warning
+            )
+            return
+        }
+
+        registerUndo(for: batch, on: undoManager)
+
+        let operationID = UUID()
+        activeDeleteOperationID = operationID
+        dataset.isDeletingFiles = true
+        let targets = batch.snapshots.map(\.file)
+        let suppressionTokens = dataset.beginSuppressingWatcher(
+            for: targets.map(\.path)
+        )
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            await self.trashFilesAndReconcile(
+                targets: targets,
+                expectedSessionID: batch.expectedSessionID,
+                operationID: operationID,
+                suppressionTokens: suppressionTokens,
+                existingBatch: batch,
+                undoManager: undoManager
+            )
+        }
+    }
+
+    private func executeUndo(
+        batch: DeletionHistoryBatch,
+        operationID: UUID,
+        suppressionTokens: [String: UUID]
+    ) async {
+        defer {
+            finishDeleteOperation(id: operationID, suppressionTokens: suppressionTokens)
+        }
+
+        let snapshots = batch.snapshots
+        dataset.status = snapshots.count == 1
+            ? "Restoring 1 file from Trash..."
+            : "Restoring \(snapshots.count) files from Trash..."
+
+        let moveOutcome = await Task.detached(priority: .userInitiated) {
+            var restored: [DeletedFileUndoSnapshot] = []
+            var failedDetails: [String] = []
+            for snapshot in snapshots {
+                if FileManager.default.fileExists(atPath: snapshot.originalURL.path) {
+                    failedDetails.append("\(snapshot.file.filename) (a file with this name already exists)")
+                    continue
+                }
+                do {
+                    try FileManager.default.moveItem(at: snapshot.trashedURL, to: snapshot.originalURL)
+                    restored.append(snapshot)
+                } catch {
+                    failedDetails.append("\(snapshot.file.filename) (\(error.localizedDescription))")
+                }
+            }
+            return (restored: restored, failedDetails: failedDetails)
+        }.value
+
+        guard undoHistoryGeneration == batch.historyGeneration,
+              dataset.currentSessionID == batch.expectedSessionID else {
+            return
+        }
+
+        let restoredSnapshots = moveOutcome.restored
+        guard !restoredSnapshots.isEmpty else {
+            batch.snapshots = []
+            let message = moveOutcome.failedDetails.joined(separator: "; ")
+            dataset.status = "Could not restore deleted files."
+            _ = dataset.presentBanner(
+                title: "Could not undo deletion",
+                message: message.isEmpty ? "The trashed files are no longer available." : message,
+                severity: .error
+            )
+            return
+        }
+
+        batch.snapshots = restoredSnapshots
+        let restoredURLs = restoredSnapshots.map(\.originalURL)
+        dataset.recordKnownFileSizes(for: restoredURLs)
+
+        let existingKeys = Set(dataset.files.map { DatasetFolderWatcher.canonicalPathKey($0.path) })
+        let filesToInsert = restoredSnapshots.map(\.file).filter {
+            !existingKeys.contains(DatasetFolderWatcher.canonicalPathKey($0.path))
+        }
+        if !filesToInsert.isEmpty {
+            dataset.files.append(contentsOf: filesToInsert)
+        }
+        dataset.datasetInventoryRevisionID = UUID()
+
+        await restoreMetadataAfterUndo(
+            restoredSnapshots: restoredSnapshots,
+            expectedSessionID: batch.expectedSessionID,
+            expectedHistoryGeneration: batch.historyGeneration
+        )
+        guard undoHistoryGeneration == batch.historyGeneration,
+              dataset.currentSessionID == batch.expectedSessionID else {
+            return
+        }
+
+        spectroscopy.restoreManualSpectrumAssociations()
+        spectroscopy.rebuildSpectrumGroups()
+
+        let restoredPaths = restoredURLs.map { $0.standardizedFileURL.path }
+        for url in restoredURLs {
+            removeCachedData(for: url, clearThumbnails: false)
+        }
+        thumbnails.invalidate(standardizedPaths: restoredPaths)
+
+        if let primaryFile = restoredSnapshots.first?.file {
+            selection.updateSelection(
+                trigger: .programmatic,
+                requestRevealIfUnchanged: true
+            ) { state, visibleIDs in
+                state.selectOnly(primaryFile.id, in: visibleIDs)
+            }
+        }
+
+        if moveOutcome.failedDetails.isEmpty {
+            let text = restoredSnapshots.count == 1
+                ? "Restored \(restoredSnapshots[0].file.filename) from Trash."
+                : "Restored \(restoredSnapshots.count) files from Trash."
+            dataset.status = text
+            dataset.presentToast(
+                title: "Restored from Trash",
+                message:
+                    "\(restoredSnapshots.count) file"
+                    + (restoredSnapshots.count == 1 ? "" : "s")
+            )
+        } else {
+            dataset.status = "Restored \(restoredSnapshots.count) file(s); \(moveOutcome.failedDetails.count) failed."
+            _ = dataset.presentBanner(
+                title: "Some files could not be restored",
+                message: moveOutcome.failedDetails.joined(separator: "; "),
+                severity: .warning
+            )
+        }
+    }
+
+    private func cleanupMetadataAfterDeletion(
+        deletedFiles: [SXMMetadata],
+        expectedSessionID: UUID?
+    ) async {
+        guard !deletedFiles.isEmpty,
+              let session = dataset.activeDatasetSession,
+              let folderURL = dataset.folder else {
+            return
+        }
+        let deletedPaths = Set(deletedFiles.compactMap {
+            session.pathIndex.sxmPath(for: $0.id)
+        })
+
+        var updatedRecord = session.verifiedRecord
+        if !deletedPaths.isEmpty {
+            let updatedAt = Date()
+            do {
+                updatedRecord = try await dataset.metadataStore.updateDataset(
+                    id: session.datasetID
+                ) { record in
+                    for tag in record.tags {
+                        try record.replaceTagMembers(
+                            id: tag.id,
+                            with: tag.sxmPaths.filter { !deletedPaths.contains($0) }
+                        )
+                    }
+                    let remainingAssociations = record.manualAssociations.filter {
+                        !deletedPaths.contains($0.sxmPath)
+                    }
+                    if remainingAssociations != record.manualAssociations {
+                        try record.replaceManualAssociations(
+                            with: remainingAssociations,
+                            updatedAt: updatedAt
+                        )
+                    }
+                    let remainingAxisPreferences = record.spectrumAxisPreferences.filter {
+                        !deletedPaths.contains($0.key.sxmPath)
+                    }
+                    if remainingAxisPreferences != record.spectrumAxisPreferences {
+                        try record.replaceSpectrumAxisPreferences(
+                            with: remainingAxisPreferences,
+                            updatedAt: updatedAt
+                        )
+                    }
+                }
+            } catch {
+                guard dataset.currentSessionID == expectedSessionID else { return }
+                _ = dataset.presentBanner(
+                    title: "Files were deleted, but tag metadata cleanup failed",
+                    message: error.localizedDescription,
+                    severity: .error,
+                    actions: dataset.shouldPresentMetadataWarning ? [.showMetadataDetails] : []
+                )
+            }
+        }
+
+        guard dataset.currentSessionID == expectedSessionID else { return }
+        activateRebuiltSession(
+            baseSession: session,
+            folderURL: folderURL,
+            verifiedRecord: updatedRecord,
+            indexFailureTitle: "Files were deleted, but dataset index update failed"
+        )
+    }
+
+    private func restoreMetadataAfterUndo(
+        restoredSnapshots: [DeletedFileUndoSnapshot],
+        expectedSessionID: UUID?,
+        expectedHistoryGeneration: UInt64
+    ) async {
+        guard let session = dataset.activeDatasetSession,
+              let folderURL = dataset.folder else {
+            return
+        }
+
+        let hasAnyMetadataToRestore = restoredSnapshots.contains {
+            $0.relativePath != nil
+                && (!$0.memberTagIDs.isEmpty
+                    || !$0.manualAssociations.isEmpty
+                    || !$0.spectrumAxisPreferences.isEmpty)
+        }
+
+        var updatedRecord = session.verifiedRecord
+        if hasAnyMetadataToRestore {
+            let updatedAt = Date()
+            do {
+                updatedRecord = try await dataset.metadataStore.updateDataset(
+                    id: session.datasetID
+                ) { record in
+                    for snapshot in restoredSnapshots {
+                        guard let relPath = snapshot.relativePath else { continue }
+                        for tagID in snapshot.memberTagIDs {
+                            guard let existingTag = record.tags.first(where: { $0.id == tagID }) else {
+                                continue
+                            }
+                            if !existingTag.sxmPaths.contains(relPath) {
+                                try record.replaceTagMembers(
+                                    id: tagID,
+                                    with: existingTag.sxmPaths + [relPath]
+                                )
+                            }
+                        }
+                    }
+
+                    let restoredAssociations = restoredSnapshots.flatMap(\.manualAssociations)
+                    if !restoredAssociations.isEmpty {
+                        let existingDATPaths = Set(record.manualAssociations.map(\.datPath))
+                        let additions = restoredAssociations.filter { !existingDATPaths.contains($0.datPath) }
+                        if !additions.isEmpty {
+                            try record.replaceManualAssociations(
+                                with: record.manualAssociations + additions,
+                                updatedAt: updatedAt
+                            )
+                        }
+                    }
+
+                    let restoredPreferences = restoredSnapshots.flatMap(\.spectrumAxisPreferences)
+                    if !restoredPreferences.isEmpty {
+                        let existingKeys = Set(record.spectrumAxisPreferences.map(\.key))
+                        let additions = restoredPreferences.filter { !existingKeys.contains($0.key) }
+                        if !additions.isEmpty {
+                            try record.replaceSpectrumAxisPreferences(
+                                with: record.spectrumAxisPreferences + additions,
+                                updatedAt: updatedAt
+                            )
+                        }
+                    }
+                }
+            } catch {
+                guard undoHistoryGeneration == expectedHistoryGeneration,
+                      dataset.currentSessionID == expectedSessionID else {
+                    return
+                }
+                _ = dataset.presentBanner(
+                    title: "Files were restored, but metadata restoration failed",
+                    message: error.localizedDescription,
+                    severity: .warning
+                )
+            }
+        }
+
+        guard undoHistoryGeneration == expectedHistoryGeneration,
+              dataset.currentSessionID == expectedSessionID else {
+            return
+        }
+        activateRebuiltSession(
+            baseSession: session,
+            folderURL: folderURL,
+            verifiedRecord: updatedRecord,
+            indexFailureTitle: "Files were restored, but dataset index update failed"
+        )
+    }
+
+    private func activateRebuiltSession(
+        baseSession: ActiveDatasetSession,
+        folderURL: URL,
+        verifiedRecord: DatasetRecordV1,
+        indexFailureTitle: String
+    ) {
+        do {
+            let pathIndex = try DatasetPathIndex(
+                folderURL: folderURL,
+                sxmFiles: dataset.files,
+                spectroscopyFiles: dataset.spectra
+            )
+            let updatedSession = try ActiveDatasetSession(
+                sessionID: baseSession.sessionID,
+                datasetID: baseSession.datasetID,
+                folderURL: baseSession.folderURL,
+                verifiedRecord: verifiedRecord,
+                pathIndex: pathIndex
+            )
+            if dataset.datasetSessionGate.activate(updatedSession) {
+                dataset.activeDatasetSession = updatedSession
+                dataset.publishUpdatedTagPresentation(
+                    tags: updatedSession.verifiedRecord.tags,
+                    expandingTagID: nil,
+                    activeTagResolution: .firstAvailable,
+                    datasetID: updatedSession.datasetID
+                )
+            }
+        } catch {
+            _ = dataset.presentBanner(
+                title: indexFailureTitle,
+                message: error.localizedDescription,
+                severity: .warning
+            )
         }
     }
 
@@ -878,59 +1535,6 @@ public final class TagAndDeletionController {
         }
     }
 
-    internal func removeTags(forDeletedFiles deletedFiles: [SXMMetadata]) {
-        guard !deletedFiles.isEmpty,
-              let session = dataset.activeDatasetSession else {
-            return
-        }
-        let deletedPaths = Set(deletedFiles.compactMap {
-            session.pathIndex.sxmPath(for: $0.id)
-        })
-        guard !deletedPaths.isEmpty else { return }
-        let updatedAt = Date()
-        dataset.performMetadataMutation(
-            unavailableMessage: DatasetSessionController.metadataUnavailableForTagChangesMessage,
-            failurePrefix: "Files were deleted, but tag metadata cleanup failed",
-            mutation: { record in
-                for tag in record.tags {
-                    try record.replaceTagMembers(
-                        id: tag.id,
-                        with: tag.sxmPaths.filter { !deletedPaths.contains($0) }
-                    )
-                }
-                let remainingAssociations = record.manualAssociations.filter {
-                    !deletedPaths.contains($0.sxmPath)
-                }
-                if remainingAssociations != record.manualAssociations {
-                    try record.replaceManualAssociations(
-                        with: remainingAssociations,
-                        updatedAt: updatedAt
-                    )
-                }
-                let remainingAxisPreferences = record.spectrumAxisPreferences.filter {
-                    !deletedPaths.contains($0.key.sxmPath)
-                }
-                if remainingAxisPreferences != record.spectrumAxisPreferences {
-                    try record.replaceSpectrumAxisPreferences(
-                        with: remainingAxisPreferences,
-                        updatedAt: updatedAt
-                    )
-                }
-            },
-            onVerified: { [weak self] updatedSession in
-                guard let self else { return }
-                dataset.publishUpdatedTagPresentation(
-                    tags: updatedSession.verifiedRecord.tags,
-                    expandingTagID: nil,
-                    activeTagResolution: .firstAvailable,
-                    datasetID: updatedSession.datasetID
-                )
-                spectroscopy.restoreManualSpectrumAssociations()
-                spectroscopy.rebuildSpectrumGroups()
-            }
-        )
-    }
-
     internal func performTagMutation(
         expandingTagID: UUID? = nil,
         activeTagResolution: MissingActiveTagResolution = .firstAvailable,
@@ -961,11 +1565,41 @@ public final class TagAndDeletionController {
 
     // MARK: - Alerts
 
-    internal static func runDeletionConfirmationAlert(for targets: [SXMMetadata]) -> Bool {
+    internal static func presentAlert(
+        _ alert: NSAlert,
+        for hostWindow: NSWindow?,
+        completion: @escaping @MainActor (NSApplication.ModalResponse) -> Void
+    ) {
+        if let hostWindow {
+            alert.beginSheetModal(for: hostWindow) { response in
+                Task { @MainActor in
+                    completion(response)
+                }
+            }
+        } else {
+            completion(alert.runModal())
+        }
+    }
+
+    internal static func presentAlert(
+        _ alert: NSAlert,
+        for hostWindow: NSWindow?
+    ) async -> NSApplication.ModalResponse {
+        if let hostWindow {
+            return await withCheckedContinuation { continuation in
+                alert.beginSheetModal(for: hostWindow) { response in
+                    continuation.resume(returning: response)
+                }
+            }
+        }
+        return alert.runModal()
+    }
+
+    internal static func makeDeletionConfirmationAlert(for targets: [SXMMetadata]) -> NSAlert {
         let alert = NSAlert()
         alert.messageText = targets.count == 1
-            ? "Delete this SXM file?"
-            : "Delete \(targets.count) SXM files?"
+            ? "Move “\(targets[0].filename)” to Trash?"
+            : "Move \(targets.count) SXM files to Trash?"
         alert.informativeText =
             "The original file\(targets.count == 1 ? "" : "s") will be moved to the system Trash."
         alert.alertStyle = .warning
@@ -973,14 +1607,26 @@ public final class TagAndDeletionController {
             targets.map(\.filename).joined(separator: "\n"),
             lineCount: targets.count
         )
-        alert.addButton(withTitle: "Delete")
-        alert.addButton(withTitle: "Cancel")
-        return alert.runModal() == .alertFirstButtonReturn
+        let cancelButton = alert.addButton(withTitle: "Cancel")
+        cancelButton.keyEquivalent = "\r"
+        let moveButton = alert.addButton(withTitle: "Move to Trash")
+        moveButton.hasDestructiveAction = true
+        return alert
+    }
+
+    internal static func runDeletionConfirmationAlert(
+        for targets: [SXMMetadata],
+        hostWindow: NSWindow? = nil
+    ) async -> Bool {
+        let alert = makeDeletionConfirmationAlert(for: targets)
+        let response = await presentAlert(alert, for: hostWindow)
+        return response == .alertSecondButtonReturn
     }
 
     internal static func runDeletionResultAlert(
         trashedNames: [String],
-        failedNames: [String]
+        failedNames: [String],
+        hostWindow: NSWindow? = nil
     ) {
         let resultAlert = NSAlert()
         resultAlert.alertStyle = failedNames.isEmpty ? .informational : .warning
@@ -1008,7 +1654,7 @@ public final class TagAndDeletionController {
             lineCount: lineCount
         )
         resultAlert.addButton(withTitle: "OK")
-        resultAlert.runModal()
+        presentAlert(resultAlert, for: hostWindow) { _ in }
     }
 
     private func normalizedTagName(_ value: String) -> String {
