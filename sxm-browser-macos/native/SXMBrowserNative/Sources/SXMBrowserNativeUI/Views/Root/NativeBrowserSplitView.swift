@@ -112,11 +112,15 @@ final class NativeBrowserSplitController: NSSplitViewController {
         sidebarItem.holdingPriority = .init(rawValue: 251)
         sidebarItem.canCollapseFromWindowResize = true
         sidebarItem.collapseBehavior = .preferResizingSiblingsWithFixedSplitView
-        sidebarItem.allowsFullHeightLayout = false
+        sidebarItem.allowsFullHeightLayout = true
+        sidebarItem.titlebarSeparatorStyle = .none
 
         let contentItem = NSSplitViewItem(viewController: contentHost)
         contentItem.minimumThickness = CGFloat(NativePaneLayout.minimumContentWidth)
         contentItem.holdingPriority = .init(rawValue: 249)
+        if #available(macOS 26, *) {
+            contentItem.automaticallyAdjustsSafeAreaInsets = true
+        }
 
         inspectorItem = NSSplitViewItem(inspectorWithViewController: inspectorHost)
         inspectorItem.minimumThickness = CGFloat(NativePaneLayout.inspectorWidthRange.lowerBound)
