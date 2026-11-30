@@ -1,7 +1,7 @@
 # SXM Browser 项目进展评估与演进规划报告
 
-当前版本：**`v3.0.0`**（Build 99，工作分支 `feat/v3.0.0`；已完成 M1–M4 数据可靠性底座、渲染与 IO 性能引擎、多窗口架构与系统集成、纯 Swift 动态原生 UI 全面重构）。  
-实测验证（来自 [`design/v3.0-plan.md`](design/v3.0-plan.md) M2–M4 基线记录）：**≥ 450 项自动化测试通过**（M4 基线 **450/450** 全绿：[`SXMBrowserCoreTests`](native/SXMBrowserNative/Tests/SXMBrowserCoreTests) 87 项 + [`SXMBrowserAppCoreTests`](native/SXMBrowserNative/Tests/SXMBrowserAppCoreTests) 267 项 + [`SXMBrowserNativeUITests`](native/SXMBrowserNative/Tests/SXMBrowserNativeUITests) 96 项，M5 回归测试持续扩充并待封版验证）；512² 首帧渲染中位数 **`4.404 ms`** / 缩略图 **`2.196 ms`**，64 MP 极限文件峰值内存 **`514.94 MiB`**，1,000 `.sxm` + 3,000 `.dat` 目录主线程阻塞 **`< 43 ms`**，[`AppModel.swift`](native/SXMBrowserNative/Sources/SXMBrowserNativeUI/Controllers/AppModel.swift) 精简至 **`572` 行**（`< 600` 行），[`SXMBrowserSmoke`](native/SXMBrowserNative/Sources/SXMBrowserSmoke/main.swift) 标准样例（6 个 `.sxm` + 18 个 `.dat`，0 问题）与 6/6 调色板全部通过。
+当前版本：**`v3.1.0`**（Build 100；已完成 `v3.0.0` M1–M5 及 `v3.1.0` 谱线极速加载、Gwyddion 均值平面平整化、直方图对齐、AppKit 原生顶栏预览布局及跨窗口/缓存一致性修复）。  
+实测验证：**498/498 项自动化测试全绿通过**（[`SXMBrowserCoreTests`](native/SXMBrowserNative/Tests/SXMBrowserCoreTests) 109 项 + [`SXMBrowserAppCoreTests`](native/SXMBrowserNative/Tests/SXMBrowserAppCoreTests) 273 项 + [`SXMBrowserNativeUITests`](native/SXMBrowserNative/Tests/SXMBrowserNativeUITests) 116 项）；512² 首帧渲染中位数 **`4.404 ms`** / 缩略图 **`2.196 ms`**，64 MP 极限文件峰值内存 **`514.94 MiB`**，1,000 `.sxm` + 3,000 `.dat` 目录主线程阻塞 **`< 43 ms`**，[`AppModel.swift`](native/SXMBrowserNative/Sources/SXMBrowserNativeUI/Controllers/AppModel.swift) 精简至 **`< 600` 行**，[`SXMBrowserSmoke`](native/SXMBrowserNative/Sources/SXMBrowserSmoke/main.swift) 标准样例（6 个 `.sxm` + 18 个 `.dat`，0 问题）与 6/6 调色板全部通过。
 
 ---
 

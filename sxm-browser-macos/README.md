@@ -2,7 +2,7 @@
 
 本地 macOS 原生工具，用来快速浏览与检查 Nanonis `.sxm` 扫描图像及 `.dat` 点谱文件。
 
-当前发行版本：**v3.0.0**（Build 99，Apple Silicon · macOS 14+）。
+当前发行版本：**v3.1.0**（Build 100，Apple Silicon · macOS 14+）。
 
 ## macOS 原生版
 
@@ -119,7 +119,14 @@ native/SXMBrowserNative
 
 包含 4 个核心代码目标：`SXMBrowserCore`（`pread` 零拷贝解析与 `O(n)` 增量扫头 / `fastMinMax` 与 Quickselect / 4,096 项 RGBA8888 LUT + `Accelerate` vDSP 渲染 / sRGB 与透明 `NaN` 着色 / 6 套 257-stop 调色板）、`SXMBrowserAppCore`（主图与缩略图缓存隔离及优先级转发 / `RenderCoordinator` 零拷贝悬停采样 / 原子持久化与损坏备份恢复 / `1-2-5` 科学刻度 / `SXMCardSummary` 与结构化采集参数 / 二维网格导航 / `ManualAssociationRemovalPlan`）、`SXMBrowserNativeUI`（`@Observable` 域控制器与 572 行轻量 `AppModel` 组合根 / 每窗口独立 `AppModel` + `SharedAppServices` / FSEvents 实时监听 / Sheet 删图与 `UndoManager` 无损还原 / 纯 Swift 动态 `NSColor` 深浅色与高对比度主题 / 模块化视图）与 `SXMBrowserNative`（轻量 `@main` 入口 / 多窗口 `WindowGroup` / `.sxm` & `.dat` 系统 UTI 关联打开与标准菜单命令），以及 `SXMBrowserSmoke`、`SXMBrowserBenchmark` 验收工具。架构基线与演进路线见 [ROADMAP.md](ROADMAP.md)，`v3.0.0` M1–M4 详细审计台账见 [design/v3.0-plan.md](design/v3.0-plan.md)。
 
-### `v3.0.0` 里程碑摘要（M1–M4 已完成，M5 回归封版中）
+### `v3.1.0`（Build 100）更新摘要
+
+- **谱学解析与渲染提速**：引入 POSIX `pread` + 原始 `UInt8` 字节流快速浮点解析、`SpectroscopyCurvePipeline` 按键/路径局部信号与分批后台并发水化、`SpectroscopyPlotCrosshairOverlay` 悬停层隔离及稳态 min/max 曲线抽稀。
+- **Gwyddion 均值平面与平整化修正**：新增 `Mean plane (Gwyddion)`（保持原始均值高度的有限样本最小二乘去倾斜），保留 `Raw`、`Plane linear fit`、`Subtract linear fit` 并修正行扣除/求导中的大偏置精度抵消问题。
+- **原生 AppKit 顶栏与 Inspector 修复**：迁移窗口工具栏至原生 `NSToolbar`（侧栏切换按钮贴合红绿灯边缘，`Open…` 置入侧栏顶栏、`Export` 默认可见）；修复直方图 `Min`/`Max` 错位、标题换行与失焦误切换 `Custom` 问题。
+- **跨窗口与一致性修复（5 P1 + 5 P2）**：按 `datasetRevision` 隔离多窗口共享 `MatrixLoadCache`、`ProcessedRenderKey` 纳入 `modifiedTime` 防止覆写陈旧缓存、统一 Grid/Single 谱点序号、修复 `exportPNG`/QuickLook 锁尺与 `.grid` 状态同步及目录监听延迟守卫等。
+
+### `v3.0.0` 里程碑摘要（M1–M5 已完成）
 
 - **M1 · 数据可靠性底座**：旧标签迁移容错不复活（`.completedWithIssues`）、`metadata-v1.json` 损坏备份与可恢复重建、`.dat` 非目标辅助列 `Double.nan` 保留、`O(n)` `[0x1a, 0x04]` 扫头与 UTF-8/ISO-Latin1 解码、Core/AppCore 零 `AppKit`、统一 `AppTheme.formattedSI` 与外部单位后缀、`gwyddion` 与 `coolwarm` 257-stop 调色板（AFM/`Δf` 默认保留 `Basic gray`）。
 - **M2 · 渲染与 IO 性能引擎**：512² 首帧渲染中位数 **`4.404 ms`** / 缩略图 **`2.196 ms`**，64 MP 极限文件峰值内存 **`514.94 MiB`**，1,000 `.sxm` + 3,000 `.dat` 目录主线程阻塞 **`< 43 ms`**（380/380 测试全绿）。
@@ -156,7 +163,7 @@ native/SXMBrowserNative
 - **原生全高侧栏与卡片网格**：采用 `NSSplitViewController` 通顶侧栏与原生 `List(selection:)` 列表，每条 `.sxm` 附带 `28×28` 实时缩略图与聚焦/失焦对比度适配，支持标签色点、`⌥1–9` 提示、关联 `.dat` 拖拽重绑定、`"Reset to Automatic Association"` 右键恢复及缺失目标提示；主网格卡片支持 120 / 160 / 220 pt 自适应密度、真实二维方向键导航、两行精简物理摘要（`SXMCardSummary`）与 2 pt 选区外环，指针点击零意外滚动跳动。
 - **标准菜单、工具栏与自适应内容区**：顶部集成文件目录标题与文件/监听摘要、单一调色板选择器（含显式 sRGB 色块与 `Current Image` / `All Similar Channels` 作用域单选，与 Inspector 双向同步）以及仅在 Single 模式显示的聚合缩放预设菜单；全内容区采用无偏色中性舞台 `bgStage`，曲线图与直方图画布基于纯 Swift 动态 `NSColor` 自适应 Light / Dark / High Contrast 三种系统外观。
 - **单图浏览与无遮挡科学辅助**：Single 模式切换文件保留缩略图/上一帧防闪白占位，超过 80 ms 才显示轻量进度并带 40 ms 按键连发防抖与 `±1` 预取；支持光标锚定滚轮缩放、双击 Fit/100%、左下角浮动缩放胶囊与右下角 `1-2-5` 比例尺（自动避让）；支持在 Inspector 开关屏幕竖向 `Screen Colorbar` 与默认关闭的底部 `(x, y, z)` 悬停读数条（由 `RenderCoordinator.processedSample` 零额外内存直读）。
-- **科学成像、6 套调色板与物理分类默认规则**：解码阶段对 `:SCAN_DIR: up` 纵向翻转归一化使 `+Y` 朝上；支持通道、Forward/Backward、处理模式（`Raw`、`Subtract average`、`Subtract slope`、`Subtract linear fit`、`Differentiate`、`Plane linear fit`）与跨文件标尺/通道锁定：
+- **科学成像、6 套调色板与物理分类默认规则**：解码阶段对 `:SCAN_DIR: up` 纵向翻转归一化使 `+Y` 朝上；支持通道、Forward/Backward、常用处理模式（`Raw`、`Mean plane (Gwyddion)`、`Plane linear fit`、`Subtract linear fit`，并保留旧版配置兼容解码）与跨文件标尺/通道锁定：
   - **Topography（`Z` / `Height` / `Topography`）**：默认 **Dusk Violet** + `Plane linear fit`（`Double` 精度最小二乘平面扣除）。
   - **Conductance / Current（`Current`、`dI/dV`、`LI Demod` 等）**：默认 **Dusk Violet** + `Raw`。
   - **AFM / PLL（`Frequency Shift`、`Amplitude`、`Excitation`、`Phase`）**：默认 **Basic gray** + `Raw`。
