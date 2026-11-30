@@ -38,9 +38,20 @@ public final class SpectroscopyCurvePipeline {
         let cacheKey: String
     }
 
+    private struct ResolvedSpectrumStamp {
+        let spectrumID: UUID
+        let curveID: UUID
+        let wasInputLoaded: Bool
+        let cacheKey: String?
+        let pathGeneration: UInt64
+        let signal: CurveResolutionSignal?
+        let pathSignal: CurveResolutionSignal?
+        let dataVersion: UInt64
+    }
+
     private struct ResolvedGroupCacheEntry {
         let resolvedGroup: SpectroscopyGroup
-        let spectrumSignals: [(signal: CurveResolutionSignal, dataVersion: UInt64)]
+        let stamps: [ResolvedSpectrumStamp]
         let globalResetRevision: UInt64
     }
 
@@ -72,9 +83,11 @@ public final class SpectroscopyCurvePipeline {
     @ObservationIgnored private var keysByStandardizedPath: [String: Set<String>] = [:]
     @ObservationIgnored private var pathByCacheKey: [String: String] = [:]
     @ObservationIgnored private var pathInvalidationGenerations: [String: UInt64] = [:]
+    @ObservationIgnored private var pathSignals: [String: CurveResolutionSignal] = [:]
     @ObservationIgnored private var signalsByCacheKey: [String: CurveResolutionSignal] = [:]
     @ObservationIgnored private var fileIdentityCache: [SpectroscopyFile.ID: CachedFileIdentity] = [:]
     @ObservationIgnored private var resolvedGroupCache: [String: ResolvedGroupCacheEntry] = [:]
+    @ObservationIgnored private var groupRenderIDsByStandardizedPath: [String: Set<String>] = [:]
     @ObservationIgnored private let curveLimiter: AsyncLimiter
     @ObservationIgnored private let curveLoader: CurveLoader
 
@@ -158,6 +171,15 @@ public final class SpectroscopyCurvePipeline {
         return created
     }
 
+    private func pathSignal(forStandardizedPath path: String) -> CurveResolutionSignal {
+        if let existing = pathSignals[path] {
+            return existing
+        }
+        let created = CurveResolutionSignal()
+        pathSignals[path] = created
+        return created
+    }
+
     public func cachedCurve(for file: SpectroscopyFile) -> SpectroscopyCurve? {
         _ = globalResetRevision
         let (_, key) = resolvedIdentity(for: file)
@@ -179,15 +201,39 @@ public final class SpectroscopyCurvePipeline {
         }
 
         if let cachedEntry = resolvedGroupCache[group.renderID],
-           cachedEntry.globalResetRevision == globalResetRevision {
-            var allVersionsMatch = true
-            for pair in cachedEntry.spectrumSignals {
-                _ = pair.signal.uiRevision
-                if pair.signal.dataVersion != pair.dataVersion {
-                    allVersionsMatch = false
+           cachedEntry.globalResetRevision == globalResetRevision,
+           cachedEntry.stamps.count == group.spectra.count {
+            var isValidHit = true
+            for index in group.spectra.indices {
+                let spectrum = group.spectra[index]
+                let stamp = cachedEntry.stamps[index]
+                guard stamp.spectrumID == spectrum.id,
+                      stamp.curveID == spectrum.curve.id,
+                      stamp.wasInputLoaded == spectrum.curve.isDataLoaded else {
+                    isValidHit = false
+                    break
+                }
+                if !spectrum.curve.isDataLoaded {
+                    let (standardizedPath, key) = resolvedIdentity(for: spectrum)
+                    let currentPathGen = pathInvalidationGenerations[standardizedPath] ?? 0
+                    guard stamp.cacheKey == key,
+                          stamp.pathGeneration == currentPathGen,
+                          let sig = stamp.signal,
+                          sig.dataVersion == stamp.dataVersion else {
+                        isValidHit = false
+                        break
+                    }
                 }
             }
-            if allVersionsMatch {
+            if isValidHit {
+                for stamp in cachedEntry.stamps {
+                    if let sig = stamp.signal {
+                        _ = sig.uiRevision
+                    }
+                    if let pSig = stamp.pathSignal {
+                        _ = pSig.uiRevision
+                    }
+                }
                 return cachedEntry.resolvedGroup
             }
         }
@@ -195,18 +241,47 @@ public final class SpectroscopyCurvePipeline {
         var didSubstitute = false
         var resolvedSpectra: [SpectroscopyFile] = []
         resolvedSpectra.reserveCapacity(group.spectra.count)
-        var trackedSignals: [(signal: CurveResolutionSignal, dataVersion: UInt64)] = []
-        trackedSignals.reserveCapacity(group.spectra.count)
+        var stamps: [ResolvedSpectrumStamp] = []
+        stamps.reserveCapacity(group.spectra.count)
+        var groupPaths: [String] = []
+        groupPaths.reserveCapacity(group.spectra.count)
 
         for spectrum in group.spectra {
             guard !spectrum.curve.isDataLoaded else {
                 resolvedSpectra.append(spectrum)
+                stamps.append(
+                    ResolvedSpectrumStamp(
+                        spectrumID: spectrum.id,
+                        curveID: spectrum.curve.id,
+                        wasInputLoaded: true,
+                        cacheKey: nil,
+                        pathGeneration: 0,
+                        signal: nil,
+                        pathSignal: nil,
+                        dataVersion: 0
+                    )
+                )
                 continue
             }
-            let (_, key) = resolvedIdentity(for: spectrum)
+            let (standardizedPath, key) = resolvedIdentity(for: spectrum)
             let sig = signal(forCacheKey: key)
+            let pSig = pathSignal(forStandardizedPath: standardizedPath)
             _ = sig.uiRevision
-            trackedSignals.append((sig, sig.dataVersion))
+            _ = pSig.uiRevision
+            let currentPathGen = pathInvalidationGenerations[standardizedPath] ?? 0
+            stamps.append(
+                ResolvedSpectrumStamp(
+                    spectrumID: spectrum.id,
+                    curveID: spectrum.curve.id,
+                    wasInputLoaded: false,
+                    cacheKey: key,
+                    pathGeneration: currentPathGen,
+                    signal: sig,
+                    pathSignal: pSig,
+                    dataVersion: sig.dataVersion
+                )
+            )
+            groupPaths.append(standardizedPath)
 
             if let loadedCurve = curveCache.value(forKey: key),
                loadedCurve.columnSchema == spectrum.curve.columnSchema {
@@ -224,12 +299,16 @@ public final class SpectroscopyCurvePipeline {
         if resolvedGroupCache.count >= 512,
            resolvedGroupCache[group.renderID] == nil {
             resolvedGroupCache.removeAll(keepingCapacity: true)
+            groupRenderIDsByStandardizedPath.removeAll(keepingCapacity: true)
         }
         resolvedGroupCache[group.renderID] = ResolvedGroupCacheEntry(
             resolvedGroup: resolvedGroup,
-            spectrumSignals: trackedSignals,
+            stamps: stamps,
             globalResetRevision: globalResetRevision
         )
+        for standardizedPath in groupPaths {
+            groupRenderIDsByStandardizedPath[standardizedPath, default: []].insert(group.renderID)
+        }
         return resolvedGroup
     }
 
@@ -254,14 +333,17 @@ public final class SpectroscopyCurvePipeline {
         var curveErrors: [SpectroscopyFile.ID: String] = [:]
         var scopedToken: UInt64 = 14_695_981_039_346_656_037 ^ globalInvalidationGeneration
         scopedToken &*= 1_099_511_628_211
-        for spectrum in resolvedVisible where !spectrum.curve.isDataLoaded {
+        for spectrum in resolvedVisible {
             let (standardizedPath, key) = resolvedIdentity(for: spectrum)
+            _ = pathSignal(forStandardizedPath: standardizedPath).uiRevision
+            let pathGen = pathInvalidationGenerations[standardizedPath] ?? 0
+            scopedToken = (scopedToken ^ pathGen) &* 1_099_511_628_211
+
+            guard !spectrum.curve.isDataLoaded else { continue }
             _ = signal(forCacheKey: key).uiRevision
             if let message = errorsByCacheKey[key] {
                 curveErrors[spectrum.id] = message
             }
-            let pathGen = pathInvalidationGenerations[standardizedPath] ?? 0
-            scopedToken = (scopedToken ^ pathGen) &* 1_099_511_628_211
         }
         return (resolvedGroup, resolvedVisible, curveErrors, scopedToken)
     }
@@ -474,6 +556,12 @@ public final class SpectroscopyCurvePipeline {
         pathInvalidationGenerations.removeAll()
         fileIdentityCache.removeAll()
         resolvedGroupCache.removeAll()
+        groupRenderIDsByStandardizedPath.removeAll()
+        for pathSig in pathSignals.values {
+            pathSig.dataVersion &+= 1
+            pathSig.uiRevision &+= 1
+        }
+        pathSignals.removeAll()
         for sig in signalsByCacheKey.values {
             sig.dataVersion &+= 1
             sig.uiRevision &+= 1
@@ -496,6 +584,15 @@ public final class SpectroscopyCurvePipeline {
 
         for path in uniquePaths {
             pathInvalidationGenerations[path, default: 0] &+= 1
+            if let pathSig = pathSignals[path] {
+                pathSig.dataVersion &+= 1
+                pathSig.uiRevision &+= 1
+            }
+            if let renderIDs = groupRenderIDsByStandardizedPath.removeValue(forKey: path) {
+                for renderID in renderIDs {
+                    resolvedGroupCache.removeValue(forKey: renderID)
+                }
+            }
             guard let keys = keysByStandardizedPath.removeValue(forKey: path) else {
                 continue
             }

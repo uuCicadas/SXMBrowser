@@ -673,6 +673,247 @@ struct SpectroscopyPerformanceBenchTests {
         #expect(cardA == cardA)
         #expect(cardA != cardB)
     }
+
+    @MainActor
+    @Test
+    func resolveGroupAndSignalsHandlePreservedIDModifiedTimeChangesAndLRUEviction() async throws {
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("spec-cache-stale-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let targetURL = dir.appendingPathComponent("target.dat").standardizedFileURL
+        let otherURL = dir.appendingPathComponent("other.dat").standardizedFileURL
+        let stableSpectrumID = UUID()
+        let stableCurveID = UUID()
+        let t1 = Date(timeIntervalSince1970: 1_700_000_100)
+        let t2 = Date(timeIntervalSince1970: 1_700_000_200)
+
+        let makeSpectrum: (UUID, UUID, URL, Date) -> SpectroscopyFile = { specID, curveID, url, modified in
+            let curve = SpectroscopyCurve(
+                id: curveID,
+                filename: url.lastPathComponent,
+                modifiedTime: modified,
+                columns: ["Bias (V)", "Current (A)"],
+                valuesByColumn: [:],
+                x: [],
+                y: [],
+                isDataLoaded: false
+            )
+            return SpectroscopyFile(
+                id: specID,
+                path: url,
+                filename: url.lastPathComponent,
+                kind: .bias,
+                experiment: "Bias Spectroscopy",
+                modifiedTime: modified,
+                savedTime: nil,
+                position: nil,
+                xLabel: "Bias (V)",
+                yLabel: "Current (A)",
+                colorIndex: 0,
+                curve: curve
+            )
+        }
+
+        let pipeline = SpectroscopyCurvePipeline(
+            concurrencyLimit: 2,
+            countLimit: 1,
+            totalCostLimit: 64 * 1024 * 1024
+        ) { file in
+            let marker = file.modifiedTime == t2 ? 2.0 : 1.0
+            return SpectroscopyCurve(
+                id: file.curve.id,
+                filename: file.filename,
+                modifiedTime: file.modifiedTime,
+                columns: file.curve.columns,
+                valuesByColumn: [
+                    "Bias (V)": [0.0, marker],
+                    "Current (A)": [marker, marker * 2.0],
+                ],
+                x: [0.0, marker],
+                y: [marker, marker * 2.0],
+                isDataLoaded: true
+            )
+        }
+
+        let sxmTarget = makeTestSXM(filename: "target.sxm")
+        let sxmOther = makeTestSXM(filename: "other.sxm", modifiedOffset: 50)
+        let specT1 = makeSpectrum(stableSpectrumID, stableCurveID, targetURL, t1)
+        let specT2 = makeSpectrum(stableSpectrumID, stableCurveID, targetURL, t2)
+        let specOther = makeSpectrum(UUID(), UUID(), otherURL, t1)
+
+        let groupT1 = try #require(SpectroscopyGroup.compatibleGroups(sxm: sxmTarget, spectra: [specT1]).first)
+        let groupT2 = try #require(SpectroscopyGroup.compatibleGroups(sxm: sxmTarget, spectra: [specT2]).first)
+        let groupOther = try #require(SpectroscopyGroup.compatibleGroups(sxm: sxmOther, spectra: [specOther]).first)
+        #expect(groupT1.renderID == groupT2.renderID)
+
+        // Case A: Unloaded resolveGroup -> invalidate(standardizedPath:) -> preserved-ID modifiedTime t2 -> load.
+        let model = AppModel(curvePipeline: pipeline, persistsLastFolder: false)
+        let presentationT1 = PresentedSpectroscopyGroup(group: groupT1, visibleSpectra: groupT1.spectra)
+        let unloadedObsCounter = ObservationTrackerCounter()
+        withObservationTracking {
+            _ = pipeline.resolvedPlotState(for: presentationT1.group, visibleSpectra: presentationT1.visibleSpectra)
+        } onChange: {
+            Task { @MainActor in
+                unloadedObsCounter.invalidationCount += 1
+            }
+        }
+
+        let initialResolved = pipeline.resolveGroup(groupT1)
+        #expect(!initialResolved.spectra[0].curve.isDataLoaded)
+
+        pipeline.invalidate(standardizedPath: targetURL.path)
+        await Task.yield()
+        #expect(unloadedObsCounter.invalidationCount == 1)
+
+        let afterInvalidateT2 = pipeline.resolveGroup(groupT2)
+        #expect(afterInvalidateT2.spectra[0].modifiedTime == t2)
+        #expect(!afterInvalidateT2.spectra[0].curve.isDataLoaded)
+
+        await pipeline.loadCurves(for: groupT2.spectra)
+        let loadedT2 = pipeline.resolveGroup(groupT2)
+        #expect(loadedT2.spectra[0].curve.isDataLoaded)
+        #expect(loadedT2.spectra[0].curve.modifiedTime == t2)
+        #expect(loadedT2.spectra[0].curve.y == [2.0, 4.0])
+
+        // Case B: Load groupT1 (after resetting t1) -> LRU evict via otherGroup -> unloaded resolveGroup(t1)
+        // -> invalidate(standardizedPath:) -> resolveGroup(t2) & load(t2) must not stick on t1.
+        pipeline.invalidateAll()
+        await pipeline.loadCurves(for: groupT1.spectra)
+        #expect(pipeline.resolveGroup(groupT1).spectra[0].curve.y == [1.0, 2.0])
+
+        // countLimit == 1 evicts target_t1 and prunes key_t1 from keysByStandardizedPath.
+        await pipeline.loadCurves(for: groupOther.spectra)
+        let postEvictT1 = pipeline.resolveGroup(groupT1)
+        #expect(!postEvictT1.spectra[0].curve.isDataLoaded)
+        #expect(postEvictT1.spectra[0].modifiedTime == t1)
+
+        pipeline.invalidate(standardizedPath: targetURL.path)
+        let postInvalidateT2 = pipeline.resolveGroup(groupT2)
+        #expect(!postInvalidateT2.spectra[0].curve.isDataLoaded)
+        #expect(postInvalidateT2.spectra[0].modifiedTime == t2)
+
+        await pipeline.loadCurves(for: groupT2.spectra)
+        let postEvictLoadedT2 = pipeline.resolveGroup(groupT2)
+        #expect(postEvictLoadedT2.spectra[0].curve.isDataLoaded)
+        #expect(postEvictLoadedT2.spectra[0].curve.modifiedTime == t2)
+        #expect(postEvictLoadedT2.spectra[0].curve.y == [2.0, 4.0])
+
+        // Silence unused model warning while exercising AppModel pipeline wiring.
+        #expect(model.curvePipeline === pipeline)
+    }
+
+    @MainActor
+    @Test
+    func scopedInvalidationTokenStaysConstantAcrossMultiBatchPartialLoadsOver64Curves() async throws {
+        let curveCount = 80
+        let sxm = makeTestSXM(filename: "multibatch.sxm")
+        var spectra: [SpectroscopyFile] = []
+        spectra.reserveCapacity(curveCount)
+        for index in 0..<curveCount {
+            let filename = String(format: "mb_%03d.dat", index)
+            let modified = Date(timeIntervalSince1970: 1_700_001_000 + TimeInterval(index))
+            let curve = SpectroscopyCurve(
+                filename: filename,
+                modifiedTime: modified,
+                columns: ["Bias (V)", "Current (A)"],
+                valuesByColumn: [:],
+                x: [],
+                y: [],
+                isDataLoaded: false
+            )
+            spectra.append(
+                SpectroscopyFile(
+                    path: URL(fileURLWithPath: "/tmp/multibatch-test/\(filename)"),
+                    filename: filename,
+                    kind: .bias,
+                    experiment: "Bias Spectroscopy",
+                    modifiedTime: modified,
+                    savedTime: nil,
+                    position: nil,
+                    xLabel: "Bias (V)",
+                    yLabel: "Current (A)",
+                    colorIndex: index,
+                    curve: curve
+                )
+            )
+        }
+        let group = try #require(SpectroscopyGroup.compatibleGroups(sxm: sxm, spectra: spectra).first)
+        #expect(group.spectra.count == curveCount)
+
+        final class LoadCounter: @unchecked Sendable {
+            private let lock = NSLock()
+            private var counts: [String: Int] = [:]
+
+            func record(_ filename: String) {
+                lock.lock()
+                counts[filename, default: 0] += 1
+                lock.unlock()
+            }
+
+            var totalCalls: Int {
+                lock.lock()
+                defer { lock.unlock() }
+                return counts.values.reduce(0, +)
+            }
+        }
+
+        let loadCounter = LoadCounter()
+        let pipeline = SpectroscopyCurvePipeline(
+            concurrencyLimit: 4,
+            countLimit: 128,
+            totalCostLimit: 64 * 1024 * 1024
+        ) { file in
+            loadCounter.record(file.filename)
+            return SpectroscopyCurve(
+                id: file.curve.id,
+                filename: file.filename,
+                modifiedTime: file.modifiedTime,
+                columns: file.curve.columns,
+                valuesByColumn: [
+                    "Bias (V)": [0.0, 1.0],
+                    "Current (A)": [1.0, 2.0],
+                ],
+                x: [0.0, 1.0],
+                y: [1.0, 2.0],
+                isDataLoaded: true
+            )
+        }
+
+        let model = AppModel(curvePipeline: pipeline, persistsLastFolder: false)
+        let assoc = try SpectroscopyController.computeAssociations(
+            spectra: spectra,
+            sxmFiles: [sxm],
+            checkCancellation: false
+        )
+        model.dataset.files = [sxm]
+        model.dataset.spectra = spectra
+        model.applySpectrumAssociations(assoc)
+
+        let presentation = try #require(model.presentedSpectrumGroups(for: sxm).first)
+        let initialContext = model.resolvedPlotContext(for: presentation)
+        let initialTaskID = try #require(initialContext.loadTaskID)
+
+        // Load only batch 1 (64 curves); loadTaskID must stay identical so .task(id:) does not restart batch 2.
+        await pipeline.loadCurves(for: Array(group.spectra.prefix(64)))
+        let midBatchContext = model.resolvedPlotContext(for: presentation)
+        #expect(midBatchContext.visibleSpectra.filter(\.curve.isDataLoaded).count == 64)
+        #expect(midBatchContext.loadTaskID == initialTaskID)
+
+        // Loading the remaining 16 curves via ensureCurvesLoaded completes cleanly without duplicating batch 1.
+        await model.ensureCurvesLoaded(for: group)
+        #expect(loadCounter.totalCalls == curveCount)
+        let completedContext = model.resolvedPlotContext(for: presentation)
+        #expect(completedContext.visibleSpectra.filter(\.curve.isDataLoaded).count == curveCount)
+        #expect(completedContext.loadTaskID == nil)
+
+        // Invalidating any spectrum path (even one beyond batch 1) updates loadTaskID cleanly.
+        pipeline.invalidate(standardizedPath: group.spectra[70].path.standardizedFileURL.path)
+        let invalidatedContext = model.resolvedPlotContext(for: presentation)
+        let restartedTaskID = try #require(invalidatedContext.loadTaskID)
+        #expect(restartedTaskID != initialTaskID)
+    }
 }
 
 private extension Duration {
