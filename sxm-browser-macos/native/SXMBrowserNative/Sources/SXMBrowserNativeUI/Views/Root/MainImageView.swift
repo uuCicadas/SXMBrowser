@@ -277,293 +277,1121 @@ internal enum ToolbarPalettePresentation {
     }
 }
 
-struct BrowserToolbar: CustomizableToolbarContent {
-    @Bindable var model: AppModel
+internal enum BrowserToolbar {
+    static let identifier = NSToolbar.Identifier("SXM Browser.MainToolbar.v3_1")
 
-    internal static func showsZoomControls(for mode: BrowserMode) -> Bool {
+    enum ItemID {
+        static let sidebarOpen = NSToolbarItem.Identifier("sidebar-open")
+        static let folderSummary = NSToolbarItem.Identifier("folder-summary")
+        static let viewMode = NSToolbarItem.Identifier("view-mode")
+        static let previousFile = NSToolbarItem.Identifier("previous-file")
+        static let nextFile = NSToolbarItem.Identifier("next-file")
+        static let imageZoom = NSToolbarItem.Identifier("image-zoom")
+        static let filePosition = NSToolbarItem.Identifier("file-position")
+        static let palette = NSToolbarItem.Identifier("palette")
+        static let exportPNG = NSToolbarItem.Identifier("export-png")
+        static let browserActions = NSToolbarItem.Identifier("browser-actions")
+        static let inspector = NSToolbarItem.Identifier("inspector")
+    }
+
+    static func showsZoomControls(for mode: BrowserMode) -> Bool {
         mode == .single
     }
+}
 
-    private var activePalette: PaletteName {
-        ToolbarPalettePresentation.activePalette(for: model)
+/// Manages the window's native AppKit `NSToolbar` so the system sidebar toggle
+/// sits beside the window traffic lights before `.sidebarTrackingSeparator`,
+/// while keeping full toolbar customization, dynamic Single-mode zoom controls,
+/// and synchronous test introspection.
+@MainActor
+internal final class BrowserToolbarController: NSObject, NSToolbarDelegate, NSToolbarItemValidation {
+    private weak var model: AppModel?
+    private weak var window: NSWindow?
+    private var toolbar: NSToolbar?
+    private var isDetached = false
+    private var observationGeneration: UInt64 = 0
+    private var isSyncScheduled = false
+
+    private weak var toggleSidebarItem: NSToolbarItem?
+    private weak var sidebarOpenButton: NSButton?
+    private weak var folderSummaryHost: NSHostingView<ToolbarFolderSummaryView>?
+    private weak var viewModeControl: NSSegmentedControl?
+    private weak var previousFileButton: NSButton?
+    private weak var nextFileButton: NSButton?
+    private weak var imageZoomButton: ToolbarCapsuleMenuButton?
+    private weak var filePositionField: NSTextField?
+    private weak var paletteButton: PaletteToolbarPillButton?
+    private weak var exportButton: NSButton?
+    private weak var browserActionsButton: NSButton?
+    private weak var inspectorButton: NSButton?
+
+    init(model: AppModel) {
+        self.model = model
+        super.init()
     }
 
-    var body: some CustomizableToolbarContent {
-        ToolbarItem(id: "sidebar", placement: .navigation) {
-            Button {
-                model.toggleSidebar()
-            } label: {
-                Label("File List", systemImage: "sidebar.left")
-            }
-            .help(model.actualSidebarVisible ? "Hide file list" : "Show file list")
+    func attach(to window: NSWindow) {
+        if self.window === window, self.toolbar != nil {
+            sync()
+            return
         }
-        .customizationBehavior(.disabled)
+        detach(clearWindowToolbar: false)
+        isDetached = false
+        self.window = window
+        window.toolbarStyle = .unifiedCompact
+        window.titleVisibility = .hidden
 
-        ToolbarItem(id: "folder-summary", placement: .navigation) {
-            ToolbarFolderSummaryView(model: model)
-        }
-        .customizationBehavior(.disabled)
+        let toolbar = NSToolbar(identifier: BrowserToolbar.identifier)
+        toolbar.delegate = self
+        toolbar.allowsUserCustomization = true
+        toolbar.autosavesConfiguration = true
+        toolbar.displayMode = .iconOnly
+        self.toolbar = toolbar
+        window.toolbar = toolbar
 
-        ToolbarItem(id: "view-mode") {
-            Picker("View mode", selection: Binding(
-                get: { model.mode }, set: { model.setMode($0) }
-            )) {
-                Label("Grid", systemImage: "square.grid.2x2").tag(BrowserMode.grid)
-                Label("Single", systemImage: "rectangle").tag(BrowserMode.single)
-            }
-            .pickerStyle(.segmented)
-            .labelStyle(.iconOnly)
-            .frame(width: 84)
-            .help("Switch between grid and single-image views")
-        }
-
-        ToolbarItem(id: "previous-file") {
-            Button {
-                model.stepSelection(-1)
-            } label: {
-                Label("Previous File", systemImage: "chevron.left")
-            }
-            .disabled(!model.canStepSelection(by: -1))
-            .help("Previous visible file")
-        }
-
-        ToolbarItem(id: "next-file") {
-            Button {
-                model.stepSelection(1)
-            } label: {
-                Label("Next File", systemImage: "chevron.right")
-            }
-            .disabled(!model.canStepSelection(by: 1))
-            .help("Next visible file")
-        }
-
-        if Self.showsZoomControls(for: model.mode) {
-            ToolbarItem(id: "image-zoom") {
-                ViewerZoomControls(model: model)
-            }
-        }
-
-        ToolbarItem(id: "file-position", placement: .status) {
-            Text(model.selectedPositionText)
-                .font(AppTheme.Typography.secondary.monospacedDigit())
-                .foregroundStyle(AppTheme.textSecondary)
-                .help("File position")
-        }
-
-        ToolbarItem(id: "export-png") {
-            Button {
-                model.exportPNG()
-            } label: {
-                Label("Export PNG…", systemImage: "square.and.arrow.up")
-            }
-            .disabled(model.selectedImage == nil)
-        }
-        .defaultCustomization(.hidden)
-
-        ToolbarItem(id: "browser-actions", placement: .primaryAction) {
-            browserActionsMenu
-        }
-
-        ToolbarItem(id: "palette", placement: .primaryAction) {
-            Menu {
-                Section("Color Palette") {
-                    Picker("Color Palette", selection: Binding(
-                        get: { activePalette },
-                        set: { model.viewer.applyPalette($0) }
-                    )) {
-                        ForEach(PaletteName.allCases, id: \.self) { palette in
-                            Label {
-                                Text(palette.label)
-                            } icon: {
-                                Image(nsImage: PaletteSwatchRenderer.image(for: palette))
-                            }
-                            .tag(palette)
-                        }
-                    }
-                    .pickerStyle(.inline)
-                    .labelsHidden()
-                }
-
-                Divider()
-
-                Section("Apply to:") {
-                    ForEach(PaletteApplicationScope.allCases) { scope in
-                        Button {
-                            model.viewer.setPaletteScope(scope)
-                        } label: {
-                            Text(
-                                ToolbarPalettePresentation.scopeOptionLabel(
-                                    scope,
-                                    activeScope: model.paletteScope
-                                )
-                            )
-                        }
-                    }
-                }
-            } label: {
-                HStack(spacing: AppTheme.Spacing.xs) {
-                    PaletteSwatch(palette: activePalette)
-                    Text(activePalette.label)
-                        .font(AppTheme.Typography.secondary)
-                        .foregroundStyle(AppTheme.textPrimary)
-                        .lineLimit(1)
-                }
-            }
-            .menuStyle(.borderlessButton)
-            .fixedSize()
-            .help(
-                "Color palette: \(activePalette.label) (\(ToolbarPalettePresentation.scopeTitle(for: model.paletteScope)))"
-            )
-            .accessibilityLabel("Color palette")
-            .accessibilityValue(
-                "\(activePalette.label), \(ToolbarPalettePresentation.scopeTitle(for: model.paletteScope))"
-            )
-        }
-
-        ToolbarItem(id: "inspector", placement: .primaryAction) {
-            Button {
-                model.toggleInspector()
-            } label: {
-                Label("Inspector", systemImage: "sidebar.right")
-            }
-            .help(model.actualInspectorVisible ? "Hide inspector" : "Show inspector")
-        }
-        .customizationBehavior(.disabled)
+        sync()
+        armObservationTracking()
     }
 
-    private var browserActionsMenu: some View {
-        Menu {
-            if model.mode == .single {
-                Menu("Image Zoom") {
-                    Button("Fit to Window") {
-                        model.fitViewer()
-                    }
-                    .disabled(!model.canAdjustViewerTransform)
-
-                    Button("Actual Size (100%)") {
-                        model.showViewerActualSize()
-                    }
-                    .disabled(!model.canAdjustViewerTransform)
-
-                    Divider()
-
-                    Button("Zoom In") {
-                        model.zoomViewerIn()
-                    }
-                    .disabled(!model.canZoomViewerIn)
-
-                    Button("Zoom Out") {
-                        model.zoomViewerOut()
-                    }
-                    .disabled(!model.canZoomViewerOut)
-
-                    Divider()
-
-                    ForEach(
-                        viewerZoomPresetScales,
-                        id: \.self
-                    ) { scale in
-                        Button(
-                            viewerZoomPercentageLabel(
-                                for: scale
-                            )
-                        ) {
-                            model.setViewerScale(scale)
-                        }
-                        .disabled(
-                            !model.canAdjustViewerTransform
-                        )
-                    }
-                }
-
-                Divider()
-            }
-
-            if model.mode == .grid {
-                Picker(
-                    "Grid density",
-                    selection: $model.gridDensity
-                ) {
-                    ForEach(GridDensity.allCases) { density in
-                        Text(density.label).tag(density)
-                    }
-                }
-
-                Button {
-                    model.toggleGridSpectroscopyCards()
-                } label: {
-                    Label(
-                        model.showsGridSpectroscopyCards
-                            ? "Hide Spectrum Cards in Grid"
-                            : "Show Spectrum Cards in Grid",
-                        systemImage:
-                            "waveform.path.ecg.rectangle"
-                    )
-                }
-                .disabled(model.spectra.isEmpty)
-
-                Divider()
-            }
-
-            Button {
-                _ = model.copySelectedImageToPasteboard()
-            } label: {
-                Label(
-                    "Copy Image",
-                    systemImage: "doc.on.doc"
-                )
-            }
-            .disabled(model.selectedImage == nil)
-
-            Button {
-                model.exportPNG()
-            } label: {
-                Label(
-                    "Export PNG…",
-                    systemImage: "square.and.arrow.up"
-                )
-            }
-            .disabled(model.selectedImage == nil)
-
-            Button {
-                model.revealSelectedFilesInFinder()
-            } label: {
-                Label(
-                    "Show in Finder",
-                    systemImage: "folder"
-                )
-            }
-            .disabled(model.selectedCount == 0)
-
-            Divider()
-
-            Button {
-                model.resetLayout()
-            } label: {
-                Label("Reset Layout", systemImage: "rectangle.3.group")
-            }
-
-            if model.selectionActionPresentation.placement
-                == .overflow {
-                Divider()
-                Button(role: .destructive) {
-                    model.deleteSelectedFiles()
-                } label: {
-                    Label(
-                        "Move to Trash…",
-                        systemImage: "trash"
-                    )
-                }
-                .disabled(!model.canDeleteSelection)
-            }
-        } label: {
-            Image(systemName: "ellipsis.circle")
-                .font(AppTheme.Typography.body)
+    func detach(clearWindowToolbar: Bool = true) {
+        isDetached = true
+        observationGeneration &+= 1
+        if clearWindowToolbar, let window, window.toolbar === toolbar {
+            window.toolbar = nil
         }
-        .menuStyle(.borderlessButton)
-        .fixedSize()
-        .help("More browser actions")
-        .accessibilityLabel("More browser actions")
+        toolbar?.delegate = nil
+        toolbar = nil
+        window = nil
+    }
+
+    func sync() {
+        guard !isDetached, let model, let toolbar else { return }
+
+        if let window {
+            if window.toolbarStyle != .unifiedCompact {
+                window.toolbarStyle = .unifiedCompact
+            }
+            if window.titleVisibility != .hidden {
+                window.titleVisibility = .hidden
+            }
+        }
+
+        syncDynamicItemMembership(model: model, in: toolbar)
+
+        toggleSidebarItem?.toolTip = model.actualSidebarVisible
+            ? "Hide file list (⌃⌘S)"
+            : "Show file list (⌃⌘S)"
+
+        if let sidebarOpenButton {
+            sidebarOpenButton.isEnabled = model.canOpenFolder
+        }
+
+        if let folderSummaryHost {
+            folderSummaryHost.rootView = ToolbarFolderSummaryView(model: model)
+            folderSummaryHost.invalidateIntrinsicContentSize()
+        }
+
+        if let viewModeControl {
+            let expectedSegment = model.mode == .grid ? 0 : 1
+            if viewModeControl.selectedSegment != expectedSegment {
+                viewModeControl.selectedSegment = expectedSegment
+            }
+        }
+
+        previousFileButton?.isEnabled = model.canStepSelection(by: -1)
+        nextFileButton?.isEnabled = model.canStepSelection(by: 1)
+
+        if let imageZoomButton {
+            imageZoomButton.titleText = model.viewerZoomLabel
+            imageZoomButton.isEnabled = model.canAdjustViewerTransform
+            imageZoomButton.accessibilityValueText = model.viewerZoomLabel
+            imageZoomButton.invalidateIntrinsicContentSize()
+        }
+
+        if let filePositionField {
+            filePositionField.stringValue = model.selectedPositionText
+            filePositionField.sizeToFit()
+        }
+
+        if let paletteButton {
+            let activePalette = ToolbarPalettePresentation.activePalette(for: model)
+            let scopeTitle = ToolbarPalettePresentation.scopeTitle(for: model.paletteScope)
+            paletteButton.update(palette: activePalette)
+            paletteButton.toolTip = "Color palette: \(activePalette.label) (\(scopeTitle))"
+            paletteButton.setAccessibilityValue("\(activePalette.label), \(scopeTitle)")
+        }
+
+        exportButton?.isEnabled = model.selectedImage != nil
+
+        if let inspectorButton {
+            inspectorButton.toolTip = model.actualInspectorVisible
+                ? "Hide inspector (⌥⌘I)"
+                : "Show inspector (⌥⌘I)"
+            inspectorButton.setAccessibilityValue(model.actualInspectorVisible ? "Visible" : "Hidden")
+        }
+
+        toolbar.validateVisibleItems()
+    }
+
+    private func syncDynamicItemMembership(model: AppModel, in toolbar: NSToolbar) {
+        // Keep `sidebar-open` only while sidebar is visible, positioned immediately before `.sidebarTrackingSeparator`.
+        let shouldShowSidebarOpen = model.isSidebarVisible && model.actualSidebarVisible
+        let currentSidebarOpenIndex = toolbar.items.firstIndex {
+            $0.itemIdentifier == BrowserToolbar.ItemID.sidebarOpen
+        }
+        if shouldShowSidebarOpen && currentSidebarOpenIndex == nil {
+            let insertIndex = toolbar.items.firstIndex {
+                $0.itemIdentifier == .sidebarTrackingSeparator
+            } ?? min(2, toolbar.items.count)
+            toolbar.insertItem(withItemIdentifier: BrowserToolbar.ItemID.sidebarOpen, at: insertIndex)
+        } else if !shouldShowSidebarOpen, let idx = currentSidebarOpenIndex {
+            toolbar.removeItem(at: idx)
+        }
+
+        // Toggle `image-zoom` dynamically so Grid mode excludes it and Single mode exposes it.
+        let shouldShowZoom = BrowserToolbar.showsZoomControls(for: model.mode)
+        let currentZoomIndex = toolbar.items.firstIndex {
+            $0.itemIdentifier == BrowserToolbar.ItemID.imageZoom
+        }
+        if shouldShowZoom && currentZoomIndex == nil {
+            let insertIndex: Int
+            if let paletteIndex = toolbar.items.firstIndex(where: { $0.itemIdentifier == BrowserToolbar.ItemID.palette }) {
+                insertIndex = paletteIndex + 1
+            } else if let exportIndex = toolbar.items.firstIndex(where: { $0.itemIdentifier == BrowserToolbar.ItemID.exportPNG }) {
+                insertIndex = exportIndex
+            } else {
+                insertIndex = toolbar.items.count
+            }
+            toolbar.insertItem(withItemIdentifier: BrowserToolbar.ItemID.imageZoom, at: insertIndex)
+        } else if !shouldShowZoom, let idx = currentZoomIndex {
+            toolbar.removeItem(at: idx)
+        }
+    }
+
+    private func toolbarItem(for identifier: NSToolbarItem.Identifier) -> NSToolbarItem? {
+        toolbar?.items.first { $0.itemIdentifier == identifier }
+    }
+
+    private func armObservationTracking() {
+        guard !isDetached, let model else { return }
+        observationGeneration &+= 1
+        let expectedGeneration = observationGeneration
+        withObservationTracking {
+            _ = model.mode
+            _ = model.isSidebarVisible
+            _ = model.actualSidebarVisible
+            _ = model.actualInspectorVisible
+            _ = model.canOpenFolder
+            _ = model.selectedImage
+            _ = model.selectedID
+            _ = model.selectedCount
+            _ = model.selectedChannel
+            _ = model.selectedPalette
+            _ = model.stmPreviewPalette
+            _ = model.paletteScope
+            _ = model.viewerZoomLabel
+            _ = model.canAdjustViewerTransform
+            _ = model.canZoomViewerIn
+            _ = model.canZoomViewerOut
+            _ = model.selectedPositionText
+            _ = model.visibleFiles.count
+            _ = model.folder
+            _ = model.datasetLoadState
+            _ = model.watchState
+            _ = model.files.count
+            _ = model.spectra.count
+            _ = model.gridDensity
+            _ = model.showsGridSpectroscopyCards
+            _ = model.selectionActionPresentation.placement
+            _ = model.canDeleteSelection
+        } onChange: { [weak self] in
+            Task { @MainActor [weak self] in
+                guard let self,
+                      !self.isDetached,
+                      self.observationGeneration == expectedGeneration else { return }
+                self.scheduleSyncAndRearm()
+            }
+        }
+    }
+
+    private func scheduleSyncAndRearm() {
+        guard !isSyncScheduled else { return }
+        isSyncScheduled = true
+        DispatchQueue.main.async { [weak self] in
+            guard let self, !self.isDetached else { return }
+            self.isSyncScheduled = false
+            self.sync()
+            self.armObservationTracking()
+        }
+    }
+
+    // MARK: - NSToolbarDelegate
+
+    func toolbarDefaultItemIdentifiers(_ toolbar: NSToolbar) -> [NSToolbarItem.Identifier] {
+        var ids: [NSToolbarItem.Identifier] = [
+            .toggleSidebar,
+            .flexibleSpace,
+        ]
+        if let model, model.isSidebarVisible && model.actualSidebarVisible {
+            ids.append(BrowserToolbar.ItemID.sidebarOpen)
+        } else if model == nil {
+            ids.append(BrowserToolbar.ItemID.sidebarOpen)
+        }
+        ids.append(contentsOf: [
+            .sidebarTrackingSeparator,
+            BrowserToolbar.ItemID.folderSummary,
+            .flexibleSpace,
+            BrowserToolbar.ItemID.viewMode,
+            BrowserToolbar.ItemID.previousFile,
+            BrowserToolbar.ItemID.nextFile,
+            .flexibleSpace,
+            BrowserToolbar.ItemID.palette,
+        ])
+        if BrowserToolbar.showsZoomControls(for: model?.mode ?? .grid) {
+            ids.append(BrowserToolbar.ItemID.imageZoom)
+        }
+        ids.append(contentsOf: [
+            BrowserToolbar.ItemID.exportPNG,
+            BrowserToolbar.ItemID.browserActions,
+            .space,
+            BrowserToolbar.ItemID.inspector,
+        ])
+        return ids
+    }
+
+    func toolbarAllowedItemIdentifiers(_ toolbar: NSToolbar) -> [NSToolbarItem.Identifier] {
+        [
+            .toggleSidebar,
+            .sidebarTrackingSeparator,
+            BrowserToolbar.ItemID.sidebarOpen,
+            BrowserToolbar.ItemID.folderSummary,
+            BrowserToolbar.ItemID.viewMode,
+            BrowserToolbar.ItemID.previousFile,
+            BrowserToolbar.ItemID.nextFile,
+            BrowserToolbar.ItemID.imageZoom,
+            BrowserToolbar.ItemID.filePosition,
+            BrowserToolbar.ItemID.palette,
+            BrowserToolbar.ItemID.exportPNG,
+            BrowserToolbar.ItemID.browserActions,
+            BrowserToolbar.ItemID.inspector,
+            .space,
+            .flexibleSpace,
+        ]
+    }
+
+    func toolbarImmovableItemIdentifiers(_ toolbar: NSToolbar) -> Set<NSToolbarItem.Identifier> {
+        [
+            .toggleSidebar,
+            .sidebarTrackingSeparator,
+            BrowserToolbar.ItemID.sidebarOpen,
+            BrowserToolbar.ItemID.folderSummary,
+            BrowserToolbar.ItemID.inspector,
+        ]
+    }
+
+    func toolbarWillAddItem(_ notification: Notification) {
+        guard let item = notification.userInfo?["item"] as? NSToolbarItem else { return }
+        if item.itemIdentifier == .toggleSidebar {
+            item.target = self
+            item.action = #selector(handleToggleSidebar(_:))
+            item.label = "File List"
+            item.paletteLabel = "Toggle File List"
+            item.toolTip = (model?.actualSidebarVisible ?? true)
+                ? "Hide file list (⌃⌘S)"
+                : "Show file list (⌃⌘S)"
+            toggleSidebarItem = item
+        }
+    }
+
+    func toolbar(
+        _ toolbar: NSToolbar,
+        itemForItemIdentifier itemIdentifier: NSToolbarItem.Identifier,
+        willBeInsertedIntoToolbar flag: Bool
+    ) -> NSToolbarItem? {
+        guard let model else { return nil }
+        let item = NSToolbarItem(itemIdentifier: itemIdentifier)
+
+        switch itemIdentifier {
+        case BrowserToolbar.ItemID.sidebarOpen:
+            let button = makeToolbarButton(
+                title: "Open…",
+                symbolName: "folder",
+                accessibilityLabel: "Open folder",
+                action: #selector(handleOpenFolder(_:))
+            )
+            button.font = NSFont.systemFont(ofSize: 12, weight: .medium)
+            button.isEnabled = model.canOpenFolder
+            item.view = button
+            item.label = "Open…"
+            item.paletteLabel = "Open Folder"
+            item.toolTip = "Open folder (⌘O)"
+            sidebarOpenButton = button
+
+        case BrowserToolbar.ItemID.folderSummary:
+            let host = NSHostingView(rootView: ToolbarFolderSummaryView(model: model))
+            host.sizingOptions = [.intrinsicContentSize]
+            host.setContentHuggingPriority(.required, for: .horizontal)
+            host.setContentCompressionResistancePriority(.defaultHigh, for: .horizontal)
+            item.view = host
+            item.label = "Folder Summary"
+            item.paletteLabel = "Folder Summary"
+            folderSummaryHost = host
+
+        case BrowserToolbar.ItemID.viewMode:
+            let control = NSSegmentedControl(
+                labels: [BrowserMode.grid.label, BrowserMode.single.label],
+                trackingMode: .selectOne,
+                target: self,
+                action: #selector(handleViewModeChanged(_:))
+            )
+            control.segmentStyle = .automatic
+            control.segmentDistribution = .fit
+            control.selectedSegment = model.mode == .grid ? 0 : 1
+            control.setToolTip("Grid view (⌘1)", forSegment: 0)
+            control.setToolTip("Single image view (⌘2)", forSegment: 1)
+            control.setAccessibilityLabel("View mode")
+            control.sizeToFit()
+            item.view = control
+            item.label = "View Mode"
+            item.paletteLabel = "View Mode"
+            item.toolTip = "Switch between Grid (⌘1) and Single (⌘2) views"
+            viewModeControl = control
+
+        case BrowserToolbar.ItemID.previousFile:
+            let button = makeToolbarButton(
+                title: nil,
+                symbolName: "chevron.left",
+                accessibilityLabel: "Previous File",
+                action: #selector(handlePreviousFile(_:))
+            )
+            button.isEnabled = model.canStepSelection(by: -1)
+            item.view = button
+            item.label = "Previous File"
+            item.paletteLabel = "Previous File"
+            item.toolTip = "Previous visible file (⌘[)"
+            previousFileButton = button
+
+        case BrowserToolbar.ItemID.nextFile:
+            let button = makeToolbarButton(
+                title: nil,
+                symbolName: "chevron.right",
+                accessibilityLabel: "Next File",
+                action: #selector(handleNextFile(_:))
+            )
+            button.isEnabled = model.canStepSelection(by: 1)
+            item.view = button
+            item.label = "Next File"
+            item.paletteLabel = "Next File"
+            item.toolTip = "Next visible file (⌘])"
+            nextFileButton = button
+
+        case BrowserToolbar.ItemID.imageZoom:
+            let button = ToolbarCapsuleMenuButton(
+                title: model.viewerZoomLabel,
+                accessibilityLabel: "Image zoom",
+                monospacedDigits: true,
+                menuProvider: { [weak self] in self?.buildZoomMenu() }
+            )
+            button.isEnabled = model.canAdjustViewerTransform
+            button.accessibilityValueText = model.viewerZoomLabel
+            item.view = button
+            item.label = "Image Zoom"
+            item.paletteLabel = "Image Zoom"
+            item.toolTip = "Choose image zoom"
+            imageZoomButton = button
+
+        case BrowserToolbar.ItemID.filePosition:
+            let field = NSTextField(labelWithString: model.selectedPositionText)
+            field.font = NSFont.monospacedDigitSystemFont(ofSize: 12, weight: .regular)
+            field.textColor = AppTheme.NS.textSecondary
+            field.sizeToFit()
+            item.view = field
+            item.label = "File Position"
+            item.paletteLabel = "File Position"
+            item.toolTip = "File position"
+            filePositionField = field
+
+        case BrowserToolbar.ItemID.palette:
+            let activePalette = ToolbarPalettePresentation.activePalette(for: model)
+            let scopeTitle = ToolbarPalettePresentation.scopeTitle(for: model.paletteScope)
+            let button = PaletteToolbarPillButton(
+                palette: activePalette,
+                menuProvider: { [weak self] in self?.buildPaletteMenu() }
+            )
+            button.setAccessibilityLabel("Color palette")
+            button.setAccessibilityValue("\(activePalette.label), \(scopeTitle)")
+            item.view = button
+            item.label = "Color Palette"
+            item.paletteLabel = "Color Palette"
+            item.toolTip = "Color palette: \(activePalette.label) (\(scopeTitle))"
+            paletteButton = button
+
+        case BrowserToolbar.ItemID.exportPNG:
+            let button = makeToolbarButton(
+                title: "Export",
+                symbolName: "square.and.arrow.up",
+                accessibilityLabel: "Export PNG",
+                action: #selector(handleExportPNG(_:))
+            )
+            button.font = NSFont.systemFont(ofSize: 12, weight: .medium)
+            button.isEnabled = model.selectedImage != nil
+            item.view = button
+            item.label = "Export"
+            item.paletteLabel = "Export PNG"
+            item.toolTip = "Export PNG… (⇧⌘E)"
+            exportButton = button
+
+        case BrowserToolbar.ItemID.browserActions:
+            let button = ToolbarMenuButton(
+                symbolName: "ellipsis.circle",
+                accessibilityLabel: "More browser actions",
+                menuProvider: { [weak self] in self?.buildBrowserActionsMenu() }
+            )
+            item.view = button
+            item.label = "More Actions"
+            item.paletteLabel = "More Actions"
+            item.toolTip = "More browser actions"
+            browserActionsButton = button
+
+        case BrowserToolbar.ItemID.inspector:
+            let button = makeToolbarButton(
+                title: nil,
+                symbolName: "sidebar.right",
+                accessibilityLabel: "Inspector",
+                action: #selector(handleToggleInspector(_:))
+            )
+            button.setAccessibilityValue(model.actualInspectorVisible ? "Visible" : "Hidden")
+            item.view = button
+            item.label = "Inspector"
+            item.paletteLabel = "Inspector"
+            item.toolTip = model.actualInspectorVisible
+                ? "Hide inspector (⌥⌘I)"
+                : "Show inspector (⌥⌘I)"
+            inspectorButton = button
+
+        default:
+            return nil
+        }
+
+        return item
+    }
+
+    // MARK: - NSToolbarItemValidation
+
+    func validateToolbarItem(_ item: NSToolbarItem) -> Bool {
+        guard let model else { return false }
+        switch item.itemIdentifier {
+        case .toggleSidebar, BrowserToolbar.ItemID.inspector, BrowserToolbar.ItemID.viewMode, BrowserToolbar.ItemID.palette, BrowserToolbar.ItemID.browserActions:
+            return true
+        case BrowserToolbar.ItemID.sidebarOpen:
+            return model.canOpenFolder
+        case BrowserToolbar.ItemID.previousFile:
+            return model.canStepSelection(by: -1)
+        case BrowserToolbar.ItemID.nextFile:
+            return model.canStepSelection(by: 1)
+        case BrowserToolbar.ItemID.imageZoom:
+            return model.canAdjustViewerTransform
+        case BrowserToolbar.ItemID.exportPNG:
+            return model.selectedImage != nil
+        default:
+            return true
+        }
+    }
+
+    // MARK: - Control Builders & Actions
+
+    private func makeToolbarButton(
+        title: String?,
+        symbolName: String,
+        accessibilityLabel: String,
+        action: Selector
+    ) -> NSButton {
+        let image = NSImage(
+            systemSymbolName: symbolName,
+            accessibilityDescription: accessibilityLabel
+        )?.withSymbolConfiguration(
+            NSImage.SymbolConfiguration(pointSize: 13, weight: .regular)
+        ) ?? NSImage()
+        let button: NSButton
+        if let title {
+            button = NSButton(title: title, image: image, target: self, action: action)
+            button.imagePosition = .imageLeading
+        } else {
+            button = NSButton(image: image, target: self, action: action)
+        }
+        button.bezelStyle = .toolbar
+        button.setAccessibilityLabel(accessibilityLabel)
+        button.sizeToFit()
+        if title != nil {
+            let paddedWidth = ceil(button.fittingSize.width) + 10
+            button.frame.size.width = paddedWidth
+            button.translatesAutoresizingMaskIntoConstraints = false
+            button.widthAnchor.constraint(greaterThanOrEqualToConstant: paddedWidth).isActive = true
+        }
+        return button
+    }
+
+    @objc private func handleToggleSidebar(_ sender: Any?) {
+        model?.toggleSidebar()
+    }
+
+    @objc private func handleOpenFolder(_ sender: Any?) {
+        model?.chooseFolder()
+    }
+
+    @objc private func handleViewModeChanged(_ sender: NSSegmentedControl) {
+        let targetMode: BrowserMode = sender.selectedSegment == 1 ? .single : .grid
+        model?.setMode(targetMode)
+    }
+
+    @objc private func handlePreviousFile(_ sender: Any?) {
+        model?.stepSelection(-1)
+    }
+
+    @objc private func handleNextFile(_ sender: Any?) {
+        model?.stepSelection(1)
+    }
+
+    @objc private func handleExportPNG(_ sender: Any?) {
+        model?.exportPNG()
+    }
+
+    @objc private func handleToggleInspector(_ sender: Any?) {
+        model?.toggleInspector()
+    }
+
+    // MARK: - Menus
+
+    private func buildPaletteMenu() -> NSMenu {
+        let menu = NSMenu(title: "Color Palette")
+        guard let model else { return menu }
+
+        let activePalette = ToolbarPalettePresentation.activePalette(for: model)
+        menu.addItem(.sectionHeader(title: "Color Palette"))
+
+        for palette in PaletteName.allCases {
+            let item = NSMenuItem(
+                title: palette.label,
+                action: #selector(handleSelectPalette(_:)),
+                keyEquivalent: ""
+            )
+            item.target = self
+            item.representedObject = palette.rawValue
+            item.image = PaletteSwatchRenderer.image(for: palette)
+            item.state = palette == activePalette ? .on : .off
+            menu.addItem(item)
+        }
+
+        menu.addItem(.separator())
+        menu.addItem(.sectionHeader(title: "Apply to:"))
+
+        for scope in PaletteApplicationScope.allCases {
+            let item = NSMenuItem(
+                title: ToolbarPalettePresentation.scopeOptionLabel(
+                    scope,
+                    activeScope: model.paletteScope
+                ),
+                action: #selector(handleSelectPaletteScope(_:)),
+                keyEquivalent: ""
+            )
+            item.target = self
+            item.representedObject = scope.rawValue
+            menu.addItem(item)
+        }
+
+        return menu
+    }
+
+    @objc private func handleSelectPalette(_ sender: NSMenuItem) {
+        guard let raw = sender.representedObject as? String,
+              let palette = PaletteName(rawValue: raw) else { return }
+        model?.viewer.applyPalette(palette)
+    }
+
+    @objc private func handleSelectPaletteScope(_ sender: NSMenuItem) {
+        guard let raw = sender.representedObject as? String,
+              let scope = PaletteApplicationScope(rawValue: raw) else { return }
+        model?.viewer.setPaletteScope(scope)
+    }
+
+    private func buildZoomMenu() -> NSMenu {
+        let menu = NSMenu(title: "Image Zoom")
+        guard let model else { return menu }
+        menu.autoenablesItems = false
+
+        let zoomIn = NSMenuItem(
+            title: "Zoom In",
+            action: #selector(handleZoomIn(_:)),
+            keyEquivalent: ""
+        )
+        zoomIn.target = self
+        zoomIn.isEnabled = model.canZoomViewerIn
+        menu.addItem(zoomIn)
+
+        let zoomOut = NSMenuItem(
+            title: "Zoom Out",
+            action: #selector(handleZoomOut(_:)),
+            keyEquivalent: ""
+        )
+        zoomOut.target = self
+        zoomOut.isEnabled = model.canZoomViewerOut
+        menu.addItem(zoomOut)
+
+        menu.addItem(.separator())
+
+        let fitItem = NSMenuItem(
+            title: "Fit to Window",
+            action: #selector(handleFitViewer(_:)),
+            keyEquivalent: ""
+        )
+        fitItem.target = self
+        fitItem.isEnabled = model.canAdjustViewerTransform
+        menu.addItem(fitItem)
+
+        let actualItem = NSMenuItem(
+            title: "Actual Size (100%)",
+            action: #selector(handleActualSize(_:)),
+            keyEquivalent: ""
+        )
+        actualItem.target = self
+        actualItem.isEnabled = model.canAdjustViewerTransform
+        menu.addItem(actualItem)
+
+        menu.addItem(.separator())
+
+        for scale in viewerZoomPresetScales {
+            let presetItem = NSMenuItem(
+                title: viewerZoomPercentageLabel(for: scale),
+                action: #selector(handleSelectZoomPreset(_:)),
+                keyEquivalent: ""
+            )
+            presetItem.target = self
+            presetItem.representedObject = scale
+            presetItem.isEnabled = model.canAdjustViewerTransform
+            menu.addItem(presetItem)
+        }
+
+        return menu
+    }
+
+    @objc private func handleZoomIn(_ sender: Any?) { model?.zoomViewerIn() }
+    @objc private func handleZoomOut(_ sender: Any?) { model?.zoomViewerOut() }
+    @objc private func handleFitViewer(_ sender: Any?) { model?.fitViewer() }
+    @objc private func handleActualSize(_ sender: Any?) { model?.showViewerActualSize() }
+    @objc private func handleSelectZoomPreset(_ sender: NSMenuItem) {
+        guard let scale = sender.representedObject as? Double else { return }
+        model?.setViewerScale(scale)
+    }
+
+    private func buildBrowserActionsMenu() -> NSMenu {
+        let menu = NSMenu(title: "More browser actions")
+        guard let model else { return menu }
+        menu.autoenablesItems = false
+
+        if model.mode == .single {
+            let zoomRoot = NSMenuItem(title: "Image Zoom", action: nil, keyEquivalent: "")
+            zoomRoot.submenu = buildZoomMenu()
+            menu.addItem(zoomRoot)
+            menu.addItem(.separator())
+        }
+
+        if model.mode == .grid {
+            let densityRoot = NSMenuItem(title: "Grid Density", action: nil, keyEquivalent: "")
+            let densityMenu = NSMenu(title: "Grid Density")
+            for density in GridDensity.allCases {
+                let item = NSMenuItem(
+                    title: density.label,
+                    action: #selector(handleSelectGridDensity(_:)),
+                    keyEquivalent: ""
+                )
+                item.target = self
+                item.representedObject = density.rawValue
+                item.state = model.gridDensity == density ? .on : .off
+                densityMenu.addItem(item)
+            }
+            densityRoot.submenu = densityMenu
+            menu.addItem(densityRoot)
+
+            let cardsItem = NSMenuItem(
+                title: model.showsGridSpectroscopyCards
+                    ? "Hide Spectrum Cards in Grid"
+                    : "Show Spectrum Cards in Grid",
+                action: #selector(handleToggleGridSpectroscopyCards(_:)),
+                keyEquivalent: ""
+            )
+            cardsItem.target = self
+            cardsItem.image = NSImage(
+                systemSymbolName: "waveform.path.ecg.rectangle",
+                accessibilityDescription: nil
+            )
+            cardsItem.isEnabled = !model.spectra.isEmpty
+            menu.addItem(cardsItem)
+            menu.addItem(.separator())
+        }
+
+        let copyItem = NSMenuItem(
+            title: "Copy Image",
+            action: #selector(handleCopyImage(_:)),
+            keyEquivalent: ""
+        )
+        copyItem.target = self
+        copyItem.image = NSImage(systemSymbolName: "doc.on.doc", accessibilityDescription: nil)
+        copyItem.isEnabled = model.selectedImage != nil
+        menu.addItem(copyItem)
+
+        let exportItem = NSMenuItem(
+            title: "Export PNG…",
+            action: #selector(handleExportPNG(_:)),
+            keyEquivalent: ""
+        )
+        exportItem.target = self
+        exportItem.image = NSImage(systemSymbolName: "square.and.arrow.up", accessibilityDescription: nil)
+        exportItem.isEnabled = model.selectedImage != nil
+        menu.addItem(exportItem)
+
+        let finderItem = NSMenuItem(
+            title: "Show in Finder",
+            action: #selector(handleShowInFinder(_:)),
+            keyEquivalent: ""
+        )
+        finderItem.target = self
+        finderItem.image = NSImage(systemSymbolName: "folder", accessibilityDescription: nil)
+        finderItem.isEnabled = model.selectedCount > 0
+        menu.addItem(finderItem)
+
+        menu.addItem(.separator())
+
+        let resetItem = NSMenuItem(
+            title: "Reset Layout",
+            action: #selector(handleResetLayout(_:)),
+            keyEquivalent: ""
+        )
+        resetItem.target = self
+        resetItem.image = NSImage(systemSymbolName: "rectangle.3.group", accessibilityDescription: nil)
+        menu.addItem(resetItem)
+
+        if model.selectionActionPresentation.placement == .overflow {
+            menu.addItem(.separator())
+            let trashItem = NSMenuItem(
+                title: "Move to Trash…",
+                action: #selector(handleMoveToTrash(_:)),
+                keyEquivalent: ""
+            )
+            trashItem.target = self
+            trashItem.image = NSImage(systemSymbolName: "trash", accessibilityDescription: nil)
+            trashItem.isEnabled = model.canDeleteSelection
+            menu.addItem(trashItem)
+        }
+
+        return menu
+    }
+
+    @objc private func handleSelectGridDensity(_ sender: NSMenuItem) {
+        guard let raw = sender.representedObject as? String,
+              let density = GridDensity(rawValue: raw) else { return }
+        model?.gridDensity = density
+    }
+
+    @objc private func handleToggleGridSpectroscopyCards(_ sender: Any?) {
+        model?.toggleGridSpectroscopyCards()
+    }
+
+    @objc private func handleCopyImage(_ sender: Any?) {
+        _ = model?.copySelectedImageToPasteboard()
+    }
+
+    @objc private func handleShowInFinder(_ sender: Any?) {
+        model?.revealSelectedFilesInFinder()
+    }
+
+    @objc private func handleResetLayout(_ sender: Any?) {
+        model?.resetLayout()
+    }
+
+    @objc private func handleMoveToTrash(_ sender: Any?) {
+        model?.deleteSelectedFiles()
+    }
+}
+
+/// Shared bordered capsule button base that handles hover tracking, dynamic
+/// appearance updates, and opening an anchored `NSMenu`.
+@MainActor
+private class ToolbarCapsuleMenuBaseButton: NSButton {
+    private let menuProvider: () -> NSMenu?
+    private var isHovered = false
+    private var trackingAreaRef: NSTrackingArea?
+
+    init(
+        frame: NSRect,
+        menuProvider: @escaping () -> NSMenu?
+    ) {
+        self.menuProvider = menuProvider
+        super.init(frame: frame)
+        isBordered = false
+        title = ""
+        bezelStyle = .regularSquare
+        setButtonType(.momentaryChange)
+        focusRingType = .default
+        target = self
+        action = #selector(openMenu(_:))
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) has not been implemented")
+    }
+
+    override var isEnabled: Bool {
+        didSet {
+            alphaValue = isEnabled ? 1.0 : 0.45
+        }
+    }
+
+    override func updateTrackingAreas() {
+        super.updateTrackingAreas()
+        if let trackingAreaRef {
+            removeTrackingArea(trackingAreaRef)
+        }
+        let area = NSTrackingArea(
+            rect: bounds,
+            options: [.mouseEnteredAndExited, .activeInActiveApp, .inVisibleRect],
+            owner: self,
+            userInfo: nil
+        )
+        addTrackingArea(area)
+        trackingAreaRef = area
+    }
+
+    override func mouseEntered(with event: NSEvent) {
+        isHovered = true
+        needsDisplay = true
+    }
+
+    override func mouseExited(with event: NSEvent) {
+        isHovered = false
+        needsDisplay = true
+    }
+
+    override func viewDidChangeEffectiveAppearance() {
+        super.viewDidChangeEffectiveAppearance()
+        needsDisplay = true
+    }
+
+    override func draw(_ dirtyRect: NSRect) {
+        let pillRect = bounds.insetBy(dx: 0.5, dy: 0.5)
+        let radius = pillRect.height / 2
+        let path = NSBezierPath(roundedRect: pillRect, xRadius: radius, yRadius: radius)
+
+        let fillColor = (isHighlighted || isHovered) ? AppTheme.NS.bgRaised : AppTheme.NS.bgCard
+        fillColor.withAlphaComponent(0.92).setFill()
+        path.fill()
+
+        let strokeColor = (isHighlighted || isHovered) ? AppTheme.NS.borderStrong : AppTheme.NS.borderSubtle
+        strokeColor.setStroke()
+        path.lineWidth = 1
+        path.stroke()
+    }
+
+    @objc private func openMenu(_ sender: Any?) {
+        guard isEnabled, let menu = menuProvider() else { return }
+        menu.popUp(positioning: nil, at: NSPoint(x: 0, y: -4), in: self)
+    }
+}
+
+/// Bordered capsule toolbar pill displaying the active palette swatch, name,
+/// and disclosure chevron, popping an `NSMenu` on click.
+@MainActor
+private final class PaletteToolbarPillButton: ToolbarCapsuleMenuBaseButton {
+    private let swatchView = NSImageView()
+    private let titleField = NSTextField(labelWithString: "")
+    private let chevronView = NSImageView()
+    private var currentPalette: PaletteName
+
+    init(palette: PaletteName, menuProvider: @escaping () -> NSMenu?) {
+        self.currentPalette = palette
+        super.init(frame: NSRect(x: 0, y: 0, width: 144, height: 28), menuProvider: menuProvider)
+
+        swatchView.wantsLayer = true
+        swatchView.layer?.cornerRadius = AppTheme.Radius.badge
+        swatchView.layer?.masksToBounds = true
+        swatchView.imageScaling = .scaleAxesIndependently
+        swatchView.translatesAutoresizingMaskIntoConstraints = false
+
+        titleField.font = NSFont.systemFont(ofSize: 12, weight: .medium)
+        titleField.textColor = AppTheme.NS.textPrimary
+        titleField.lineBreakMode = .byTruncatingTail
+        titleField.maximumNumberOfLines = 1
+        titleField.translatesAutoresizingMaskIntoConstraints = false
+
+        chevronView.image = NSImage(
+            systemSymbolName: "chevron.down",
+            accessibilityDescription: nil
+        )?.withSymbolConfiguration(
+            NSImage.SymbolConfiguration(pointSize: 9, weight: .semibold)
+        )
+        chevronView.contentTintColor = AppTheme.NS.textSecondary
+        chevronView.translatesAutoresizingMaskIntoConstraints = false
+
+        let stack = NSStackView(views: [swatchView, titleField, chevronView])
+        stack.orientation = .horizontal
+        stack.alignment = .centerY
+        stack.spacing = 6
+        stack.translatesAutoresizingMaskIntoConstraints = false
+        addSubview(stack)
+
+        NSLayoutConstraint.activate([
+            swatchView.widthAnchor.constraint(equalToConstant: 42),
+            swatchView.heightAnchor.constraint(equalToConstant: 13),
+            chevronView.widthAnchor.constraint(equalToConstant: 10),
+            chevronView.heightAnchor.constraint(equalToConstant: 10),
+            stack.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 10),
+            stack.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -10),
+            stack.centerYAnchor.constraint(equalTo: centerYAnchor),
+        ])
+
+        update(palette: palette)
+    }
+
+    func update(palette: PaletteName) {
+        currentPalette = palette
+        swatchView.image = PaletteSwatchRenderer.image(for: palette)
+        if titleField.stringValue != palette.label {
+            titleField.stringValue = palette.label
+            invalidateIntrinsicContentSize()
+            frame.size = intrinsicContentSize
+        }
+        needsDisplay = true
+    }
+
+    override var intrinsicContentSize: NSSize {
+        let labelSize = titleField.intrinsicContentSize
+        let width = 10 + 42 + 6 + ceil(labelSize.width) + 6 + 10 + 10
+        return NSSize(width: width, height: 28)
+    }
+
+    override func draw(_ dirtyRect: NSRect) {
+        super.draw(dirtyRect)
+        let swatchBorderRect = convert(swatchView.frame, from: swatchView.superview)
+        let swatchPath = NSBezierPath(
+            roundedRect: swatchBorderRect,
+            xRadius: AppTheme.Radius.badge,
+            yRadius: AppTheme.Radius.badge
+        )
+        AppTheme.NS.borderSubtle.setStroke()
+        swatchPath.lineWidth = 0.5
+        swatchPath.stroke()
+    }
+}
+
+/// Bordered capsule menu pill for compact toolbar dropdowns such as zoom.
+@MainActor
+private final class ToolbarCapsuleMenuButton: ToolbarCapsuleMenuBaseButton {
+    private let titleField = NSTextField(labelWithString: "")
+    private let chevronView = NSImageView()
+
+    var titleText: String = "" {
+        didSet {
+            if titleField.stringValue != titleText {
+                titleField.stringValue = titleText
+                invalidateIntrinsicContentSize()
+                frame.size = intrinsicContentSize
+                needsDisplay = true
+            }
+        }
+    }
+
+    var accessibilityValueText: String? {
+        didSet {
+            setAccessibilityValue(accessibilityValueText)
+        }
+    }
+
+    init(
+        title: String,
+        accessibilityLabel: String,
+        monospacedDigits: Bool,
+        menuProvider: @escaping () -> NSMenu?
+    ) {
+        self.titleText = title
+        super.init(frame: NSRect(x: 0, y: 0, width: 74, height: 28), menuProvider: menuProvider)
+        setAccessibilityLabel(accessibilityLabel)
+
+        titleField.stringValue = title
+        titleField.font = monospacedDigits
+            ? NSFont.monospacedDigitSystemFont(ofSize: 12, weight: .medium)
+            : NSFont.systemFont(ofSize: 12, weight: .medium)
+        titleField.textColor = AppTheme.NS.textPrimary
+        titleField.alignment = .center
+        titleField.lineBreakMode = .byTruncatingTail
+        titleField.translatesAutoresizingMaskIntoConstraints = false
+
+        chevronView.image = NSImage(
+            systemSymbolName: "chevron.down",
+            accessibilityDescription: nil
+        )?.withSymbolConfiguration(
+            NSImage.SymbolConfiguration(pointSize: 9, weight: .semibold)
+        )
+        chevronView.contentTintColor = AppTheme.NS.textSecondary
+        chevronView.translatesAutoresizingMaskIntoConstraints = false
+
+        let stack = NSStackView(views: [titleField, chevronView])
+        stack.orientation = .horizontal
+        stack.alignment = .centerY
+        stack.spacing = 4
+        stack.translatesAutoresizingMaskIntoConstraints = false
+        addSubview(stack)
+
+        NSLayoutConstraint.activate([
+            chevronView.widthAnchor.constraint(equalToConstant: 10),
+            chevronView.heightAnchor.constraint(equalToConstant: 10),
+            stack.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 10),
+            stack.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -10),
+            stack.centerYAnchor.constraint(equalTo: centerYAnchor),
+        ])
+
+        frame.size = intrinsicContentSize
+    }
+
+    override var intrinsicContentSize: NSSize {
+        let labelSize = titleField.intrinsicContentSize
+        let width = max(66, 10 + ceil(labelSize.width) + 4 + 10 + 10)
+        return NSSize(width: width, height: 28)
+    }
+}
+
+/// Borderless toolbar icon button that pops a dynamic `NSMenu` on click.
+@MainActor
+private final class ToolbarMenuButton: NSButton {
+    private let menuProvider: () -> NSMenu?
+
+    init(
+        symbolName: String,
+        accessibilityLabel: String,
+        menuProvider: @escaping () -> NSMenu?
+    ) {
+        self.menuProvider = menuProvider
+        super.init(frame: .zero)
+        image = NSImage(
+            systemSymbolName: symbolName,
+            accessibilityDescription: accessibilityLabel
+        )?.withSymbolConfiguration(
+            NSImage.SymbolConfiguration(pointSize: 13, weight: .regular)
+        )
+        bezelStyle = .toolbar
+        setAccessibilityLabel(accessibilityLabel)
+        target = self
+        action = #selector(openMenu(_:))
+        sizeToFit()
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) has not been implemented")
+    }
+
+    @objc private func openMenu(_ sender: Any?) {
+        guard let menu = menuProvider() else { return }
+        menu.popUp(positioning: nil, at: NSPoint(x: 0, y: -4), in: self)
     }
 }
 
@@ -600,29 +1428,6 @@ private struct ToolbarFolderSummaryView: View {
         .frame(minWidth: 110, maxWidth: 240, alignment: .leading)
         .padding(.horizontal, AppTheme.Spacing.xs)
         .accessibilityElement(children: .combine)
-    }
-}
-
-/// Compact gradient chip that shows the current color palette at a glance;
-/// the surrounding menu lists every palette and scope. Drawn as an NSImage so
-/// toolbar menu labels keep the bitmap instead of collapsing it to text.
-private struct PaletteSwatch: View {
-    let palette: PaletteName
-
-    var body: some View {
-        Image(nsImage: PaletteSwatchRenderer.image(for: palette))
-            .renderingMode(.original)
-            .resizable()
-            .frame(width: 42, height: 13)
-            .clipShape(AppTheme.Radius.shape(AppTheme.Radius.badge))
-            .overlay(
-                AppTheme.Radius.shape(AppTheme.Radius.badge)
-                    .strokeBorder(
-                        AppTheme.borderSubtle,
-                        lineWidth: 0.5
-                    )
-            )
-            .accessibilityHidden(true)
     }
 }
 
@@ -691,62 +1496,6 @@ private func viewerZoomPercentageLabel(
     for scale: Double
 ) -> String {
     "\(Int((scale * 100).rounded()))%"
-}
-
-private struct ViewerZoomControls: View {
-    let model: AppModel
-
-    var body: some View {
-        Menu {
-            Button("Zoom In") {
-                model.zoomViewerIn()
-            }
-            .disabled(!model.canZoomViewerIn)
-
-            Button("Zoom Out") {
-                model.zoomViewerOut()
-            }
-            .disabled(!model.canZoomViewerOut)
-
-            Divider()
-
-            Button("Fit to Window") {
-                model.fitViewer()
-            }
-            .disabled(!model.canAdjustViewerTransform)
-
-            Button("Actual Size (100%)") {
-                model.showViewerActualSize()
-            }
-            .disabled(!model.canAdjustViewerTransform)
-
-            Divider()
-
-            ForEach(
-                viewerZoomPresetScales,
-                id: \.self
-            ) { scale in
-                Button(
-                    viewerZoomPercentageLabel(
-                        for: scale
-                    )
-                ) {
-                    model.setViewerScale(scale)
-                }
-                .disabled(!model.canAdjustViewerTransform)
-            }
-        } label: {
-            Text(model.viewerZoomLabel)
-                .font(AppTheme.Typography.secondary.monospacedDigit())
-                .frame(minWidth: 62)
-        }
-        .menuStyle(.borderlessButton)
-        .disabled(!model.canAdjustViewerTransform)
-        .fixedSize()
-        .help("Choose image zoom")
-        .accessibilityLabel("Image zoom")
-        .accessibilityValue(model.viewerZoomLabel)
-    }
 }
 
 private struct SemanticNoticeBannerContainer<Content: View>: View {

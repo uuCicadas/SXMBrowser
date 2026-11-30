@@ -49,6 +49,9 @@ public struct ContentView: View {
         workspaceContent
             .background {
                 WindowAccessor(
+                    model: model,
+                    mode: model.mode,
+                    actualSidebarVisible: model.actualSidebarVisible,
                     onWindowChange: { window in
                         model.bindHostWindow(window)
                     },
@@ -67,9 +70,6 @@ public struct ContentView: View {
             .browserMotion(.disclosure, value: model.noticePresentation.toast)
             .frame(minWidth: 680, maxWidth: .infinity, minHeight: 480, maxHeight: .infinity)
             .navigationTitle(model.selectedFile?.filename ?? "SXM Browser")
-            .toolbar(id: "SXM Browser.MainToolbar") {
-                BrowserToolbar(model: model)
-            }
             .focusedSceneValue(\.appModel, model)
             .focusedSceneValue(\.menuCommandState, model.menuCommandState)
             .focusedValue(\.appModel, model)
@@ -155,6 +155,12 @@ public struct ContentView: View {
             onWidthsChanged: model.saveLayoutWidths,
             onLayoutInteractionChanged: { interacting in
                 model.setSplitLayoutInteracting(interacting)
+            },
+            onToggleSidebarRequested: {
+                model.toggleSidebar()
+            },
+            onToggleInspectorRequested: {
+                model.toggleInspector()
             }
         ) {
             SidebarView(model: model, filenameSearchFocus: $isFilenameSearchFocused)
@@ -367,31 +373,74 @@ extension NoticeAction {
 }
 
 private struct WindowAccessor: NSViewRepresentable {
+    let model: AppModel
+    let mode: BrowserMode
+    let actualSidebarVisible: Bool
     let onWindowChange: @MainActor (NSWindow?) -> Void
     let onFirstResponderChange: @MainActor (NSResponder?) -> Void
     let onWindowWillClose: @MainActor () -> Void
 
+    @MainActor
+    final class Coordinator {
+        let toolbarController: BrowserToolbarController
+
+        init(model: AppModel) {
+            self.toolbarController = BrowserToolbarController(model: model)
+        }
+    }
+
+    func makeCoordinator() -> Coordinator {
+        Coordinator(model: model)
+    }
+
     func makeNSView(context: Context) -> WindowAccessorView {
         let view = WindowAccessorView()
+        let toolbarController = context.coordinator.toolbarController
+        view.onImmediateWindowAttach = { [weak toolbarController] window in
+            toolbarController?.attach(to: window)
+        }
+        view.onImmediateWindowDetach = { [weak toolbarController] in
+            toolbarController?.detach()
+        }
         view.onWindowChange = onWindowChange
         view.onFirstResponderChange = onFirstResponderChange
-        view.onWindowWillClose = onWindowWillClose
+        view.onWindowWillClose = { [weak toolbarController] in
+            toolbarController?.detach()
+            onWindowWillClose()
+        }
         return view
     }
 
     func updateNSView(_ nsView: WindowAccessorView, context: Context) {
+        let toolbarController = context.coordinator.toolbarController
+        nsView.onImmediateWindowAttach = { [weak toolbarController] window in
+            toolbarController?.attach(to: window)
+        }
+        nsView.onImmediateWindowDetach = { [weak toolbarController] in
+            toolbarController?.detach()
+        }
         nsView.onWindowChange = onWindowChange
         nsView.onFirstResponderChange = onFirstResponderChange
-        nsView.onWindowWillClose = onWindowWillClose
+        nsView.onWindowWillClose = { [weak toolbarController] in
+            toolbarController?.detach()
+            onWindowWillClose()
+        }
+        if let window = nsView.window {
+            toolbarController.attach(to: window)
+        }
+        toolbarController.sync()
     }
 
-    static func dismantleNSView(_ nsView: WindowAccessorView, coordinator: ()) {
+    static func dismantleNSView(_ nsView: WindowAccessorView, coordinator: Coordinator) {
         nsView.stopObserving()
+        coordinator.toolbarController.detach()
     }
 }
 
 @MainActor
 private final class WindowAccessorView: NSView {
+    var onImmediateWindowAttach: (@MainActor (NSWindow) -> Void)?
+    var onImmediateWindowDetach: (@MainActor () -> Void)?
     var onWindowChange: (@MainActor (NSWindow?) -> Void)?
     var onFirstResponderChange: (@MainActor (NSResponder?) -> Void)?
     var onWindowWillClose: (@MainActor () -> Void)?
@@ -410,12 +459,15 @@ private final class WindowAccessorView: NSView {
         super.viewDidMoveToWindow()
         stopObserving()
         guard let currentWindow = window else {
+            onImmediateWindowDetach?()
             DispatchQueue.main.async { [weak self] in
                 guard let self, self.window == nil else { return }
                 self.onWindowChange?(nil)
             }
             return
         }
+
+        onImmediateWindowAttach?(currentWindow)
 
         DispatchQueue.main.async { [weak self, weak currentWindow] in
             guard let self, let currentWindow, self.window === currentWindow else { return }

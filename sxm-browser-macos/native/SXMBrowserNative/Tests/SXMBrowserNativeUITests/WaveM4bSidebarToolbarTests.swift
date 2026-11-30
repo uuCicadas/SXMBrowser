@@ -399,7 +399,7 @@ func watchStatusAndToolbarSummaryFormatAcrossAllStates() {
 
 @MainActor
 @Test
-func hostedWorkspaceLaysOutSidebarBannersAndTogglesZoomToolbarItemBetweenGridAndSingle() throws {
+func hostedWorkspaceLaysOutSidebarBannersAndTogglesZoomToolbarItemBetweenGridAndSingle() async throws {
     let iso = makeIsolatedSidebarDefaults()
     defer { iso.cleanup() }
 
@@ -467,6 +467,8 @@ func hostedWorkspaceLaysOutSidebarBannersAndTogglesZoomToolbarItemBetweenGridAnd
         defer: false
     )
     window.isReleasedWhenClosed = false
+    let savedSidebarVisible = UserDefaults.standard.object(forKey: BrowserDefaults.sidebarVisible)
+    let savedInspectorVisible = UserDefaults.standard.object(forKey: BrowserDefaults.inspectorVisible)
     window.toolbarStyle = .unifiedCompact
     window.contentViewController = host
     defer {
@@ -474,21 +476,156 @@ func hostedWorkspaceLaysOutSidebarBannersAndTogglesZoomToolbarItemBetweenGridAnd
         window.contentViewController = nil
         window.orderOut(nil)
         window.close()
+        if let savedSidebarVisible {
+            UserDefaults.standard.set(savedSidebarVisible, forKey: BrowserDefaults.sidebarVisible)
+        } else {
+            UserDefaults.standard.removeObject(forKey: BrowserDefaults.sidebarVisible)
+        }
+        if let savedInspectorVisible {
+            UserDefaults.standard.set(savedInspectorVisible, forKey: BrowserDefaults.inspectorVisible)
+        } else {
+            UserDefaults.standard.removeObject(forKey: BrowserDefaults.inspectorVisible)
+        }
     }
 
     host.view.layoutSubtreeIfNeeded()
-    if let items = window.toolbar?.items {
-        let ids = Set(items.map(\.itemIdentifier.rawValue))
-        #expect(!ids.contains("stm-palette"))
-        #expect(!ids.contains("image-zoom"))
+    if !model.isSidebarVisible {
+        model.toggleSidebar()
+        host.view.layoutSubtreeIfNeeded()
+        try await settleMainLoop {
+            model.actualSidebarVisible
+                && (window.toolbar?.items.contains(where: { $0.itemIdentifier == BrowserToolbar.ItemID.sidebarOpen }) ?? false)
+        }
+    }
+
+    let toolbar = try #require(window.toolbar)
+    #expect(toolbar.identifier == BrowserToolbar.identifier)
+    #expect(toolbar.identifier == "SXM Browser.MainToolbar.v3_1")
+    #expect(window.titleVisibility == .hidden)
+    #expect(window.toolbarStyle == .unifiedCompact)
+    #expect(toolbar.allowsUserCustomization)
+    #expect(toolbar.autosavesConfiguration)
+
+    let gridIDs = toolbar.items.map(\.itemIdentifier)
+    #expect(!gridIDs.contains(NSToolbarItem.Identifier("stm-palette")))
+    #expect(!gridIDs.contains(BrowserToolbar.ItemID.imageZoom))
+    #expect(!gridIDs.contains(.inspectorTrackingSeparator))
+
+    let toggleIndex = try #require(gridIDs.firstIndex(of: .toggleSidebar))
+    let openIndex = try #require(gridIDs.firstIndex(of: BrowserToolbar.ItemID.sidebarOpen))
+    let separatorIndex = try #require(gridIDs.firstIndex(of: .sidebarTrackingSeparator))
+    #expect(toggleIndex < separatorIndex)
+    #expect(openIndex < separatorIndex)
+    #expect(toggleIndex < openIndex)
+
+    for expectedID in [
+        BrowserToolbar.ItemID.folderSummary,
+        BrowserToolbar.ItemID.viewMode,
+        BrowserToolbar.ItemID.previousFile,
+        BrowserToolbar.ItemID.nextFile,
+        BrowserToolbar.ItemID.palette,
+        BrowserToolbar.ItemID.exportPNG,
+        BrowserToolbar.ItemID.browserActions,
+        BrowserToolbar.ItemID.inspector,
+    ] {
+        let index = try #require(gridIDs.firstIndex(of: expectedID))
+        #expect(index > separatorIndex)
     }
 
     model.setMode(.single)
     #expect(BrowserToolbar.showsZoomControls(for: model.mode))
     host.view.layoutSubtreeIfNeeded()
+    let singleIDs = toolbar.items.map(\.itemIdentifier)
+    #expect(singleIDs.contains(BrowserToolbar.ItemID.imageZoom))
+
+    let splitController = try #require(findSplitController(in: host.view))
+    splitController.toggleSidebar(nil)
+    host.view.layoutSubtreeIfNeeded()
+    try await settleMainLoop {
+        !model.actualSidebarVisible
+            && !toolbar.items.contains(where: { $0.itemIdentifier == BrowserToolbar.ItemID.sidebarOpen })
+    }
+    let collapsedIDs = toolbar.items.map(\.itemIdentifier)
+    let collapsedToggleIndex = try #require(collapsedIDs.firstIndex(of: .toggleSidebar))
+    let collapsedSeparatorIndex = try #require(collapsedIDs.firstIndex(of: .sidebarTrackingSeparator))
+    #expect(!model.actualSidebarVisible)
+    #expect(collapsedToggleIndex < collapsedSeparatorIndex)
+    #expect(!collapsedIDs.contains(BrowserToolbar.ItemID.sidebarOpen))
+
+    splitController.toggleSidebar(nil)
+    host.view.layoutSubtreeIfNeeded()
+    try await settleMainLoop {
+        model.actualSidebarVisible
+            && toolbar.items.contains(where: { $0.itemIdentifier == BrowserToolbar.ItemID.sidebarOpen })
+    }
+    let reopenedIDs = toolbar.items.map(\.itemIdentifier)
+    #expect(model.actualSidebarVisible)
+    #expect(reopenedIDs.contains(BrowserToolbar.ItemID.sidebarOpen))
 
     model.setSidebarMode(.tag)
     host.view.layoutSubtreeIfNeeded()
     #expect(model.sidebarMode == .tag)
+}
+
+@MainActor
+private func findSplitController(in view: NSView) -> NativeBrowserSplitController? {
+    if let split = view.nextResponder as? NativeBrowserSplitController {
+        return split
+    }
+    for subview in view.subviews {
+        if let found = findSplitController(in: subview) {
+            return found
+        }
+    }
+    return nil
+}
+
+@MainActor
+private func settleMainLoop(until condition: () -> Bool) async throws {
+    for _ in 0..<50 {
+        if condition() { return }
+        try await Task.sleep(for: .milliseconds(10))
+    }
+}
+
+@MainActor
+@Test
+func splitControllerToggleActionsAndToolbarValidationRouteThroughCallbacks() {
+    let splitController = NativeBrowserSplitController()
+    _ = splitController.view
+
+    var sidebarToggleCount = 0
+    var inspectorToggleCount = 0
+    splitController.update(
+        sidebar: AnyView(EmptyView()),
+        content: AnyView(EmptyView()),
+        inspector: AnyView(EmptyView()),
+        wantsSidebar: true,
+        wantsInspector: true,
+        sidebarWidth: AppModel.defaultSidebarWidth,
+        inspectorWidth: AppModel.defaultInspectorWidth,
+        sidebarRequest: nil,
+        inspectorRequest: nil,
+        onVisibilityChanged: { _, _ in },
+        onUserSidebarChange: { _ in },
+        onUserInspectorChange: { _ in },
+        onWidthsChanged: { _, _ in },
+        onLayoutInteractionChanged: { _ in },
+        onToggleSidebarRequested: { sidebarToggleCount += 1 },
+        onToggleInspectorRequested: { inspectorToggleCount += 1 }
+    )
+
+    splitController.toggleSidebar(nil)
+    splitController.toggleInspector(nil)
+    #expect(sidebarToggleCount == 1)
+    #expect(inspectorToggleCount == 1)
+
+    let toggleItem = NSToolbarItem(itemIdentifier: .toggleSidebar)
+    toggleItem.action = #selector(NativeBrowserSplitController.toggleSidebar(_:))
+    #expect(splitController.validateUserInterfaceItem(toggleItem))
+
+    let inspectorItem = NSToolbarItem(itemIdentifier: BrowserToolbar.ItemID.inspector)
+    inspectorItem.action = #selector(NativeBrowserSplitController.toggleInspector(_:))
+    #expect(splitController.validateUserInterfaceItem(inspectorItem))
 }
 

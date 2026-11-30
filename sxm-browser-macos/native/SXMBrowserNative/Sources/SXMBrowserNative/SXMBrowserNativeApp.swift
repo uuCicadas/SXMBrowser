@@ -36,7 +36,7 @@ struct SXMBrowserNativeApp: App {
         }
         .handlesExternalEvents(matching: [])
         .windowStyle(.titleBar)
-        .windowToolbarStyle(.unifiedCompact(showsTitle: true))
+        .windowToolbarStyle(.unifiedCompact(showsTitle: false))
         .commands {
             ToolbarCommands()
             BrowserCommands(appDelegate: appDelegate)

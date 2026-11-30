@@ -61,61 +61,17 @@ struct SidebarView: View {
         _lastHandledRevealRequestID = State(initialValue: model.selectionController.scrollRevealRequestID)
     }
 
+    private var hasActiveSearch: Bool {
+        !model.filenameSearch.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }
+
+    private var showsCompactStatusRow: Bool {
+        model.isLoading || !model.scanIssues.isEmpty || hasActiveSearch
+    }
+
     var body: some View {
         VStack(alignment: .leading, spacing: AppTheme.Spacing.sm) {
             VStack(alignment: .leading, spacing: AppTheme.Spacing.sm) {
-                HStack(spacing: AppTheme.Spacing.sm) {
-                    Button {
-                        model.chooseFolder()
-                    } label: {
-                        Label("Open", systemImage: "folder")
-                            .frame(maxWidth: .infinity)
-                    }
-                    .buttonStyle(.bordered)
-                    .controlSize(.regular)
-                    .disabled(!model.canOpenFolder)
-
-                    Text(model.searchResultCountText)
-                        .font(AppTheme.Typography.meta.monospacedDigit().weight(.medium))
-                        .foregroundStyle(AppTheme.textSecondary)
-                        .padding(.horizontal, AppTheme.Spacing.sm)
-                        .padding(.vertical, AppTheme.Spacing.xs)
-                        .background(
-                            Capsule()
-                                .fill(AppTheme.subtleFill)
-                                .overlay(
-                                    Capsule()
-                                        .stroke(AppTheme.borderSubtle, lineWidth: 1)
-                                )
-                        )
-                        .accessibilityLabel("Search results")
-                        .accessibilityValue(
-                            model.searchResultCountText
-                        )
-
-                    if model.isLoading {
-                        ProgressView()
-                            .controlSize(.small)
-                    } else if !model.scanIssues.isEmpty {
-                        Button {
-                            model.showScanIssues()
-                        } label: {
-                            Label(
-                                "\(model.scanIssues.count)",
-                                systemImage: "exclamationmark.triangle.fill"
-                            )
-                            .labelStyle(.titleAndIcon)
-                        }
-                        .buttonStyle(.borderless)
-                        .foregroundStyle(AppTheme.statusWarn)
-                        .help("Show scan issues")
-                        .accessibilityLabel("Show scan issues")
-                        .accessibilityValue(
-                            "\(model.scanIssues.count) issues"
-                        )
-                    }
-                }
-
                 HStack(spacing: AppTheme.Spacing.xs) {
                     NativeSidebarSearchField(
                         text: Binding(
@@ -136,22 +92,80 @@ struct SidebarView: View {
                     UnifiedSortMenu(model: model)
                 }
 
-                HStack(spacing: AppTheme.Spacing.sm) {
-                    Picker("File grouping", selection: Binding(
-                        get: { model.sidebarMode },
-                        set: { model.setSidebarMode($0) }
-                    )) {
-                        ForEach(SidebarMode.allCases) { mode in
-                            let title = mode == .all && !model.files.isEmpty
-                                ? "\(mode.label) (\(model.files.count))"
-                                : mode.label
-                            Text(title).tag(mode)
+                Picker("File grouping", selection: Binding(
+                    get: { model.sidebarMode },
+                    set: { model.setSidebarMode($0) }
+                )) {
+                    ForEach(SidebarMode.allCases) { mode in
+                        let title: String = switch mode {
+                        case .all:
+                            model.files.isEmpty ? "All" : "All (\(model.files.count))"
+                        case .tag:
+                            "Tags"
+                        }
+                        Text(title).tag(mode)
+                    }
+                }
+                .labelsHidden()
+                .pickerStyle(.segmented)
+                .frame(maxWidth: .infinity)
+
+                if showsCompactStatusRow {
+                    HStack(spacing: AppTheme.Spacing.xs) {
+                        if model.isLoading {
+                            ProgressView()
+                                .controlSize(.small)
+                            Text("Scanning…")
+                                .font(AppTheme.Typography.meta)
+                                .foregroundStyle(AppTheme.textSecondary)
+                        } else if !model.scanIssues.isEmpty {
+                            Button {
+                                model.showScanIssues()
+                            } label: {
+                                Label(
+                                    "\(model.scanIssues.count)",
+                                    systemImage: "exclamationmark.triangle.fill"
+                                )
+                                .font(AppTheme.Typography.meta.monospacedDigit().weight(.medium))
+                                .labelStyle(.titleAndIcon)
+                            }
+                            .buttonStyle(.borderless)
+                            .foregroundStyle(AppTheme.statusWarn)
+                            .help("Show scan issues")
+                            .accessibilityLabel("Show scan issues")
+                            .accessibilityValue("\(model.scanIssues.count) issues")
+                        }
+
+                        Spacer(minLength: 0)
+
+                        if hasActiveSearch {
+                            Text(model.searchResultCountText)
+                                .font(AppTheme.Typography.meta.monospacedDigit().weight(.medium))
+                                .foregroundStyle(AppTheme.textSecondary)
+                                .padding(.horizontal, AppTheme.Spacing.sm)
+                                .padding(.vertical, 2)
+                                .background(
+                                    Capsule()
+                                        .fill(AppTheme.subtleFill)
+                                        .overlay(
+                                            Capsule()
+                                                .stroke(AppTheme.borderSubtle, lineWidth: 1)
+                                        )
+                                )
+                                .accessibilityLabel("Search results")
+                                .accessibilityValue(model.searchResultCountText)
                         }
                     }
-                    .labelsHidden()
-                    .pickerStyle(.segmented)
+                }
 
-                    if model.sidebarMode == .tag {
+                if model.sidebarMode == .tag {
+                    HStack(spacing: AppTheme.Spacing.xs) {
+                        Text(model.tags.count == 1 ? "1 tag" : "\(model.tags.count) tags")
+                            .font(AppTheme.Typography.meta.monospacedDigit())
+                            .foregroundStyle(AppTheme.textSecondary)
+
+                        Spacer(minLength: 0)
+
                         Button {
                             model.promptForNewTag()
                         } label: {
@@ -182,7 +196,7 @@ struct SidebarView: View {
                 }
             }
             .padding(.horizontal, AppTheme.Spacing.md)
-            .padding(.top, AppTheme.Spacing.sm)
+            .padding(.top, AppTheme.Spacing.xs)
 
             Group {
                 if model.isLoading {

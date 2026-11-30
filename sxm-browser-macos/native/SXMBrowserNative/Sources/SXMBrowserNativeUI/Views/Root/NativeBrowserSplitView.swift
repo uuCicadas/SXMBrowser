@@ -18,6 +18,8 @@ struct NativeBrowserSplitView<Sidebar: View, Content: View, Inspector: View>: NS
     let onVisibilityChanged: (Bool, Bool) -> Void
     let onWidthsChanged: () -> Void
     let onLayoutInteractionChanged: (Bool) -> Void
+    var onToggleSidebarRequested: () -> Void = {}
+    var onToggleInspectorRequested: () -> Void = {}
     @ViewBuilder var sidebar: () -> Sidebar
     @ViewBuilder var content: () -> Content
     @ViewBuilder var inspector: () -> Inspector
@@ -47,7 +49,9 @@ struct NativeBrowserSplitView<Sidebar: View, Content: View, Inspector: View>: NS
                 inspectorWidth = right
                 onWidthsChanged()
             },
-            onLayoutInteractionChanged: onLayoutInteractionChanged
+            onLayoutInteractionChanged: onLayoutInteractionChanged,
+            onToggleSidebarRequested: onToggleSidebarRequested,
+            onToggleInspectorRequested: onToggleInspectorRequested
         )
     }
 }
@@ -82,6 +86,8 @@ final class NativeBrowserSplitController: NSSplitViewController {
     private var onUserInspectorChange: ((Bool) -> Void)?
     private var onWidthsChanged: ((CGFloat, CGFloat) -> Void)?
     private var onLayoutInteractionChanged: ((Bool) -> Void)?
+    private var onToggleSidebarRequested: (() -> Void)?
+    private var onToggleInspectorRequested: (() -> Void)?
     private var pendingPaneViews: (sidebar: AnyView, content: AnyView, inspector: AnyView)?
 
     override func loadView() {
@@ -144,7 +150,9 @@ final class NativeBrowserSplitController: NSSplitViewController {
         onUserSidebarChange: @escaping (Bool) -> Void,
         onUserInspectorChange: @escaping (Bool) -> Void,
         onWidthsChanged: @escaping (CGFloat, CGFloat) -> Void,
-        onLayoutInteractionChanged: @escaping (Bool) -> Void
+        onLayoutInteractionChanged: @escaping (Bool) -> Void,
+        onToggleSidebarRequested: (() -> Void)? = nil,
+        onToggleInspectorRequested: (() -> Void)? = nil
     ) {
         _ = view
         let views = (sidebar: sidebar, content: content, inspector: inspector)
@@ -176,7 +184,36 @@ final class NativeBrowserSplitController: NSSplitViewController {
         self.onUserInspectorChange = onUserInspectorChange
         self.onWidthsChanged = onWidthsChanged
         self.onLayoutInteractionChanged = onLayoutInteractionChanged
+        if let onToggleSidebarRequested {
+            self.onToggleSidebarRequested = onToggleSidebarRequested
+        }
+        if let onToggleInspectorRequested {
+            self.onToggleInspectorRequested = onToggleInspectorRequested
+        }
         applyLayout(animated: hasVisibilityRequest)
+    }
+
+    @objc override func toggleSidebar(_ sender: Any?) {
+        if let onToggleSidebarRequested {
+            onToggleSidebarRequested()
+        } else {
+            super.toggleSidebar(sender)
+        }
+    }
+
+    @objc override func toggleInspector(_ sender: Any?) {
+        if let onToggleInspectorRequested {
+            onToggleInspectorRequested()
+        } else {
+            super.toggleInspector(sender)
+        }
+    }
+
+    override func validateUserInterfaceItem(_ item: any NSValidatedUserInterfaceItem) -> Bool {
+        if item.action == #selector(toggleSidebar(_:)) || item.action == #selector(toggleInspector(_:)) {
+            return true
+        }
+        return super.validateUserInterfaceItem(item)
     }
 
     override func viewDidLayout() {

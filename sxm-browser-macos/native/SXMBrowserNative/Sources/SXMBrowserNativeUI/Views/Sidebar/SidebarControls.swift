@@ -178,7 +178,8 @@ struct UnifiedSortMenu: View {
                 .lineLimit(1)
         }
         .menuStyle(.borderedButton)
-        .controlSize(.small)
+        .menuIndicator(.hidden)
+        .controlSize(.regular)
         .fixedSize()
         .help("Sort files")
         .accessibilityLabel("Sort files")
