@@ -1427,3 +1427,173 @@ func coordinatorPrimaryMatrixJoinPromotesInFlightEphemeralLoad()
     #expect(cachedPromoted.values == [77])
     #expect(await reader.invocationCount == 2)
 }
+
+@Test
+@MainActor
+func beginDatasetIsolatesSharedMatrixCacheAcrossWindows() async throws {
+    let sharedCache = MatrixLoadCache(byteLimit: 4_096)
+    let readGate = SuspensionGate<MatrixReadCall, Matrix>()
+    let readerA = TestMatrixReader(gate: readGate)
+    let readerB = TestMatrixReader()
+    let probeA = CoordinatorProbe()
+    let probeB = CoordinatorProbe()
+
+    let coordinatorA = RenderCoordinator(
+        matrixReader: readerA,
+        backend: TestRenderBackend(),
+        makeMatrixCache: { sharedCache },
+        testHooks: probeA.hooks
+    )
+    coordinatorA.onEvent = { [weak probeA] event in
+        probeA?.record(event)
+    }
+    let coordinatorB = RenderCoordinator(
+        matrixReader: readerB,
+        backend: TestRenderBackend(),
+        makeMatrixCache: { sharedCache },
+        testHooks: probeB.hooks
+    )
+    coordinatorB.onEvent = { [weak probeB] event in
+        probeB?.record(event)
+    }
+
+    var readStarts = readGate.starts.makeAsyncIterator()
+    let fileA1 = metadata(marker: 11, filename: "winA-1.sxm")
+    let fileA2 = metadata(marker: 22, filename: "winA-2.sxm")
+    let fileB = metadata(marker: 33, filename: "winB.sxm")
+    let zKey = MatrixKey(channel: "Z", direction: .fwd)
+
+    // Window A caches fileA1 and has an active in-flight load for fileA2.
+    let cachedLoadA1 = Task {
+        try await coordinatorA.matrix(for: fileA1, key: zKey)
+    }
+    let callA1 = try #require(await readStarts.next())
+    await readGate.succeed(
+        id: callA1.id,
+        with: Matrix(width: 1, height: 1, values: [11])
+    )
+    _ = try await cachedLoadA1.value
+
+    let inFlightLoadA2 = Task {
+        try await coordinatorA.matrix(for: fileA2, key: zKey)
+    }
+    let callA2 = try #require(await readStarts.next())
+
+    // Window B begins a new dataset on the shared MatrixLoadCache -> must NOT evict or cancel Window A!
+    coordinatorB.beginDataset(revision: UUID())
+    _ = try await coordinatorB.matrix(for: fileB, key: zKey)
+    coordinatorB.beginDataset(revision: UUID())
+
+    await Task.yield()
+    try? await Task.sleep(for: .milliseconds(10))
+
+    // Window A's cached matrix hits without a second read, and in-flight load completes cleanly.
+    let cacheHitA1 = try await coordinatorA.matrix(for: fileA1, key: zKey)
+    #expect(cacheHitA1.values == [11])
+
+    await readGate.succeed(
+        id: callA2.id,
+        with: Matrix(width: 1, height: 1, values: [22])
+    )
+    let loadedA2 = try await inFlightLoadA2.value
+    #expect(loadedA2.values == [22])
+    #expect(await readerA.invocationCount == 2)
+}
+
+private actor MutableValueMatrixReader: SXMMatrixReading {
+    var currentValue: Float
+
+    init(initialValue: Float) {
+        currentValue = initialValue
+    }
+
+    func setValue(_ value: Float) {
+        currentValue = value
+    }
+
+    func loadMatrix(
+        _ metadata: SXMMetadata,
+        key: MatrixKey
+    ) async throws -> Matrix {
+        Matrix(width: 1, height: 1, values: [currentValue])
+    }
+}
+
+@Test
+@MainActor
+func renderReprocessesWhenModifiedTimeChangesOrPathIsInvalidated() async throws {
+    let reader = MutableValueMatrixReader(initialValue: 10)
+    let backend = TestRenderBackend()
+    let probe = CoordinatorProbe()
+    let coordinator = coordinator(
+        reader: reader,
+        backend: backend,
+        probe: probe
+    )
+
+    let sharedID = UUID()
+    let path = URL(fileURLWithPath: "/tmp/reprocess-test.sxm")
+    let fileV1 = SXMMetadata(
+        id: sharedID,
+        path: path,
+        filename: "reprocess-test.sxm",
+        header: [:],
+        recordedTime: nil,
+        modifiedTime: Date(timeIntervalSince1970: 100),
+        pixels: (width: 1, height: 1),
+        scanRange: nil,
+        scanOffset: nil,
+        scanAngle: nil,
+        scanDir: nil,
+        zControllerOn: nil,
+        channels: [
+            SXMChannel(
+                name: "Z",
+                unit: "m",
+                directions: [.fwd],
+                kind: .topography
+            ),
+        ],
+        defaultChannel: "Z"
+    )
+    let config = renderConfiguration()
+
+    let req1 = coordinator.render(file: fileV1, configuration: config)
+    await probe.waitForImages(1)
+    #expect(coordinator.processedSample(atPixelX: 0, y: 0, for: req1.processedKey) == 10)
+
+    // 1. Same fileID, updated modifiedTime -> ProcessedRenderKey misses and loads new value.
+    await reader.setValue(42)
+    let fileV2 = SXMMetadata(
+        id: sharedID,
+        path: path,
+        filename: "reprocess-test.sxm",
+        header: [:],
+        recordedTime: nil,
+        modifiedTime: Date(timeIntervalSince1970: 200),
+        pixels: (width: 1, height: 1),
+        scanRange: nil,
+        scanOffset: nil,
+        scanAngle: nil,
+        scanDir: nil,
+        zControllerOn: nil,
+        channels: fileV1.channels,
+        defaultChannel: "Z"
+    )
+    let req2 = coordinator.render(file: fileV2, configuration: config)
+    #expect(req1.processedKey != req2.processedKey)
+    await probe.waitForImages(2)
+    #expect(coordinator.processedSample(atPixelX: 0, y: 0, for: req2.processedKey) == 42)
+
+    // 2. Invalidating an unrelated path leaves req2's processed cache and frame intact.
+    await coordinator.invalidate(forStandardizedPath: "/tmp/unrelated.sxm")
+    #expect(coordinator.processedSample(atPixelX: 0, y: 0, for: req2.processedKey) == 42)
+
+    // 3. Same modifiedTime overwrite invalidated via invalidate(forStandardizedPath:) reprocesses cleanly.
+    await reader.setValue(99)
+    await coordinator.invalidate(forStandardizedPath: path.standardizedFileURL.path)
+    #expect(coordinator.processedSample(atPixelX: 0, y: 0, for: req2.processedKey) == nil)
+    let req3 = coordinator.render(file: fileV2, configuration: config)
+    await probe.waitForImages(3)
+    #expect(coordinator.processedSample(atPixelX: 0, y: 0, for: req3.processedKey) == 99)
+}

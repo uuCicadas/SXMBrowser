@@ -708,3 +708,72 @@ func completedEphemeralEntryPromotesOnPrimaryHitAndClearsOnInvalidation()
     #expect(await cache.cachedCount == 0)
     #expect(await cache.ephemeralCachedCount == 0)
 }
+
+@Test
+func invalidateDatasetRevisionIsolatesOtherRevisionsAndCancelsOnlyMatchingInFlight()
+    async throws
+{
+    let cache = MatrixLoadCache(byteLimit: 4_096)
+    let revA = UUID()
+    let revB = UUID()
+
+    let cachedKeyA = matrixCacheKey(revision: revA, channel: "CachedA")
+    let ephemeralKeyA = matrixCacheKey(revision: revA, channel: "EphemeralA")
+    let cachedKeyB = matrixCacheKey(revision: revB, channel: "CachedB")
+    let ephemeralKeyB = matrixCacheKey(revision: revB, channel: "EphemeralB")
+
+    _ = try await cache.matrix(for: cachedKeyA, cachePolicy: .primary) {
+        Matrix(width: 1, height: 1, values: [1])
+    }
+    _ = try await cache.matrix(for: ephemeralKeyA, cachePolicy: .ephemeral) {
+        Matrix(width: 1, height: 1, values: [2])
+    }
+    _ = try await cache.matrix(for: cachedKeyB, cachePolicy: .primary) {
+        Matrix(width: 1, height: 1, values: [3])
+    }
+    _ = try await cache.matrix(for: ephemeralKeyB, cachePolicy: .ephemeral) {
+        Matrix(width: 1, height: 1, values: [4])
+    }
+
+    let loaderA = ControlledMatrixLoader()
+    let loaderB = CancellableMatrixLoader()
+    let inFlightKeyA = matrixCacheKey(revision: revA, channel: "InFlightA")
+    let inFlightKeyB = matrixCacheKey(revision: revB, channel: "InFlightB")
+
+    let requestA = Task {
+        try await cache.matrix(for: inFlightKeyA) {
+            await loaderA.load()
+        }
+    }
+    let requestB = Task {
+        try await cache.matrix(for: inFlightKeyB) {
+            try await loaderB.load()
+        }
+    }
+
+    #expect(
+        await eventually {
+            let countA = await cache.activeWaiterCount(for: inFlightKeyA)
+            let countB = await cache.activeWaiterCount(for: inFlightKeyB)
+            return countA == 1 && countB == 1
+        }
+    )
+
+    await cache.invalidate(datasetRevision: revB)
+
+    #expect(await cache.cachedKeysFromLeastToMostRecent == [cachedKeyA])
+    #expect(await cache.cachedCount == 1)
+    #expect(await cache.ephemeralCachedCount == 1)
+    #expect(await cache.activeWaiterCount(for: inFlightKeyA) == 1)
+    #expect(await cache.activeWaiterCount(for: inFlightKeyB) == 0)
+
+    await #expect(throws: CancellationError.self) {
+        _ = try await requestB.value
+    }
+    #expect(await loaderB.cancellationCount == 1)
+
+    await loaderA.succeed(with: Matrix(width: 1, height: 1, values: [42]))
+    let resultA = try await requestA.value
+    #expect(resultA.values == [42])
+    #expect(await cache.cachedCount == 2)
+}

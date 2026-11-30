@@ -106,6 +106,11 @@ struct MetadataImportPreviewSheet: View {
             .frame(maxWidth: .infinity, maxHeight: .infinity)
 
         case .failed(let message):
+            let isStale = Self.isStalePlanFailure(
+                workflow: workflow,
+                message: message,
+                model: model
+            )
             VStack(alignment: .leading, spacing: 14) {
                 Label {
                     Text(message)
@@ -115,6 +120,13 @@ struct MetadataImportPreviewSheet: View {
                         .foregroundStyle(.red)
                 }
                 .font(.body)
+                if isStale {
+                    Text(
+                        "This import preview is out of date and cannot be retried directly."
+                    )
+                    .font(.callout)
+                    .foregroundStyle(.secondary)
+                }
                 if let plan = workflow.plan {
                     planReport(plan, noChangesMessage: nil)
                 } else {
@@ -239,18 +251,37 @@ struct MetadataImportPreviewSheet: View {
                     .font(.callout)
                     .foregroundStyle(.secondary)
 
-            case .failed:
+            case .failed(let message):
+                let recovery = Self.failureRecoveryAction(
+                    for: workflow,
+                    message: message,
+                    model: model
+                )
                 Button("Close") {
                     model.dismissMetadataImport()
                 }
-                .keyboardShortcut(.cancelAction)
+                .keyboardShortcut(
+                    recovery == .dismissOnly ? .defaultAction : .cancelAction
+                )
 
-                if workflow.plan?.hasChanges == true,
-                   workflow.plan?.canApply == true {
+                switch recovery {
+                case .reprepare:
+                    Button("Re-prepare Import…") {
+                        model.dismissMetadataImport()
+                        if model.canImportMetadata {
+                            model.importMetadata()
+                        }
+                    }
+                    .keyboardShortcut(.defaultAction)
+
+                case .retry:
                     Button("Try Again") {
                         model.confirmMetadataImport()
                     }
                     .keyboardShortcut(.defaultAction)
+
+                case .dismissOnly:
+                    EmptyView()
                 }
 
             case .completed:
@@ -510,6 +541,56 @@ struct MetadataImportPreviewSheet: View {
 
     private func shortID(_ id: UUID) -> String {
         String(id.uuidString.prefix(8)).lowercased()
+    }
+
+    internal enum FailureRecoveryAction: Equatable {
+        case retry
+        case reprepare
+        case dismissOnly
+    }
+
+    internal static func failureRecoveryAction(
+        for workflow: MetadataImportWorkflow,
+        message: String,
+        model: AppModel
+    ) -> FailureRecoveryAction {
+        if isStalePlanFailure(workflow: workflow, message: message, model: model) {
+            return model.activeDatasetSession != nil ? .reprepare : .dismissOnly
+        }
+        if workflow.plan?.hasChanges == true,
+           workflow.plan?.canApply == true {
+            return .retry
+        }
+        return .dismissOnly
+    }
+
+    internal static func isStalePlanFailure(
+        workflow: MetadataImportWorkflow,
+        message: String,
+        model: AppModel
+    ) -> Bool {
+        if model.activeDatasetSession?.matches(workflow.sessionIdentity) != true {
+            return true
+        }
+        if let inventory = workflow.inventory,
+           inventory.revisionID != model.dataset.datasetInventoryRevisionID {
+            return true
+        }
+        return isStalePlanErrorMessage(message)
+    }
+
+    internal static func isStalePlanErrorMessage(_ message: String) -> Bool {
+        let staleNeedles = [
+            MetadataTransferWorkflowError.inventoryChanged.errorDescription,
+            MetadataTransferWorkflowError.sessionChanged.errorDescription,
+            DatasetMetadataImportApplyError.recordStale.errorDescription,
+            "after the import preview was made",
+            "after the preview",
+            "the open dataset changed",
+            "the import expected dataset",
+        ].compactMap { $0?.lowercased() }
+        let normalized = message.lowercased()
+        return staleNeedles.contains { normalized.contains($0) }
     }
 }
 

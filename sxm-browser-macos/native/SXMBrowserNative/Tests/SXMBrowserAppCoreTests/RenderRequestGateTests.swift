@@ -213,6 +213,19 @@ func dataSelectionsProduceDistinctProcessedKeys() {
             configuration: automaticConfiguration.processedConfiguration
         )
     )
+    #expect(
+        ProcessedRenderKey(
+            datasetRevision: revision,
+            fileID: fileID,
+            modifiedTime: Date(timeIntervalSince1970: 10),
+            configuration: automaticConfiguration.processedConfiguration
+        ) != ProcessedRenderKey(
+            datasetRevision: revision,
+            fileID: fileID,
+            modifiedTime: Date(timeIntervalSince1970: 20),
+            configuration: automaticConfiguration.processedConfiguration
+        )
+    )
 }
 
 @Test

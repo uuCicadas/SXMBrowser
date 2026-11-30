@@ -193,6 +193,7 @@ struct GridBrowserView: View {
     ) -> [SpectroscopyMarker] {
         let markerSpectra = model.spectraForMarkers(on: file)
         guard !markerSpectra.isEmpty else { return [] }
+        let indexMap = SpectroscopyMarkerIndexing.indexMap(for: file, model: model)
         return markerSpectra.enumerated().compactMap { index, spectrum in
             guard let point = model.normalizedMarkerPosition(for: spectrum, on: file) else {
                 return nil
@@ -201,7 +202,7 @@ struct GridBrowserView: View {
                 id: spectrum.id,
                 normalizedPosition: point,
                 visualStyle: SpectrumVisualStyle.resolve(index: spectrum.colorIndex),
-                displayIndex: index + 1
+                displayIndex: indexMap[spectrum.id] ?? (index + 1)
             )
         }
     }

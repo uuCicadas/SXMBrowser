@@ -550,7 +550,7 @@ public final class AppModel {
         var next = MenuCommandState()
         next.canOpenFolder = dataset.canOpenFolder
         next.hasSelection = hasSelectionIDs && selectionController.selectedCount > 0
-        next.hasSelectedImage = viewer.renderedImage(for: primaryID) != nil
+        next.hasSelectedImage = viewer.mode == .single && viewer.renderedImage(for: primaryID) != nil
         next.canExportMetadata = dataset.canExportMetadata
         next.canImportMetadata = dataset.canImportMetadata
         next.canDeleteSelection = next.hasSelection && !dataset.isMetadataBusy

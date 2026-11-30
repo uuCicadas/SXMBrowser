@@ -262,7 +262,8 @@ public final class ImageViewerController {
     }
 
     public func renderedImage(for selectedID: SXMMetadata.ID?) -> NSImage? {
-        guard let selectedID,
+        guard mode == .single,
+              let selectedID,
               let frame = renderedFrame,
               frame.request.fileID == selectedID else {
             return nil
@@ -382,10 +383,7 @@ public final class ImageViewerController {
         if isScaleLockedAcrossFiles {
             autoUnlockScaleIfUnitChanged(for: channelInfo)
         } else {
-            scalePreset = .full
-            scaleLocked = false
-            scaleMin = nil
-            scaleMax = nil
+            resetScaleState()
         }
         renderCoordinator.discardProcessedData()
     }
@@ -418,7 +416,7 @@ public final class ImageViewerController {
             isRendering = false
             transitionPlaceholderImage = nil
             transitionPlaceholderIsPriorFrame = false
-            invalidateActiveRender(clearFrame: false)
+            invalidateActiveRender(clearFrame: true)
         }
     }
 
@@ -433,7 +431,7 @@ public final class ImageViewerController {
         if mode == .single {
             refreshSelectedImage(resetScale: false)
         } else {
-            invalidateActiveRender(clearFrame: false)
+            invalidateActiveRender(clearFrame: true)
         }
     }
 
@@ -460,7 +458,7 @@ public final class ImageViewerController {
         if mode == .single {
             refreshSelectedImage(resetScale: false)
         } else {
-            invalidateActiveRender(clearFrame: false)
+            invalidateActiveRender(clearFrame: true)
         }
     }
 
@@ -513,6 +511,9 @@ public final class ImageViewerController {
     public func controlsChanged(resetScale: Bool = false) {
         persistCurrentChannelDisplayPreference()
         guard mode == .single else {
+            if resetScale && !isScaleLockedAcrossFiles {
+                resetScaleState()
+            }
             invalidateActiveRender(clearFrame: true)
             return
         }
@@ -546,6 +547,9 @@ public final class ImageViewerController {
         if mode == .single {
             refreshSelectedImage(resetScale: true)
         } else {
+            if !isScaleLockedAcrossFiles {
+                resetScaleState()
+            }
             invalidateActiveRender(clearFrame: true)
         }
     }
@@ -589,14 +593,11 @@ public final class ImageViewerController {
         guard isScaleLockedAcrossFiles || lockedScaleUnit != nil else { return }
         isScaleLockedAcrossFiles = false
         lockedScaleUnit = nil
-        scalePreset = .full
-        scaleLocked = false
-        scaleMin = nil
-        scaleMax = nil
+        resetScaleState()
         if mode == .single {
             refreshSelectedImage(resetScale: true)
         } else {
-            invalidateActiveRender(clearFrame: false)
+            invalidateActiveRender(clearFrame: true)
         }
         dataset?.presentToast(
             title: "Scale unlocked",
@@ -823,10 +824,7 @@ public final class ImageViewerController {
             return
         }
         if resetScale && !isScaleLockedAcrossFiles {
-            scalePreset = .full
-            scaleLocked = false
-            scaleMin = nil
-            scaleMax = nil
+            resetScaleState()
         }
 
         cancelCoalescedScaleRender()
@@ -1075,8 +1073,8 @@ public final class ImageViewerController {
         let direction = selectedDirection
         let processing = selectedProcessing
         let palette = selectedPalette
-        let vmin = scaleMin
-        let vmax = scaleMax
+        let vmin = scaleLocked ? scaleMin : nil
+        let vmax = scaleLocked ? scaleMax : nil
         let invert = invertPalette
 
         pngExportTask = Task { @MainActor [weak self] in
@@ -1150,14 +1148,18 @@ public final class ImageViewerController {
     }
 
     internal func exportFilename(for file: SXMMetadata) -> String {
-        let base = file.filename.replacingOccurrences(
-            of: ".sxm",
-            with: "",
-            options: [.caseInsensitive, .anchored],
-            range: nil
-        )
+        let base = Self.filenameWithoutSXMExtension(file.filename)
         let channel = selectedChannel.replacingOccurrences(of: "/", with: "-")
         return "\(base)__\(channel)__\(selectedDirection.rawValue)__\(selectedProcessing.rawValue).png"
+    }
+
+    private static func filenameWithoutSXMExtension(_ filename: String) -> String {
+        filename.replacingOccurrences(
+            of: ".sxm",
+            with: "",
+            options: [.caseInsensitive, .anchored, .backwards],
+            range: nil
+        )
     }
 
     // MARK: - Copy Image (U-09) & Quick Look PNG Export (S-12)
@@ -1166,7 +1168,8 @@ public final class ImageViewerController {
     public func copySelectedImageToPasteboard(
         pasteboard: NSPasteboard = .general
     ) -> Bool {
-        guard let selectedFile = selection?.selectedFile,
+        guard mode == .single,
+              let selectedFile = selection?.selectedFile,
               let frame = renderedFrame,
               frame.request.fileID == selectedFile.id else {
             dataset?.reportValidationRejection(
@@ -1210,7 +1213,8 @@ public final class ImageViewerController {
     public func writeQuickLookPNGFromRenderedFrame(
         for file: SXMMetadata
     ) throws -> URL? {
-        guard let frame = renderedFrame,
+        guard mode == .single,
+              let frame = renderedFrame,
               frame.request.fileID == file.id,
               let pngData = Self.encodeCGImage(frame.image, as: .png) else {
             return nil
@@ -1260,12 +1264,7 @@ public final class ImageViewerController {
         _ data: Data,
         for file: SXMMetadata
     ) throws -> URL {
-        let base = file.filename.replacingOccurrences(
-            of: ".sxm",
-            with: "",
-            options: [.caseInsensitive, .anchored],
-            range: nil
-        )
+        let base = Self.filenameWithoutSXMExtension(file.filename)
         let sanitizedBase = base.replacingOccurrences(of: "/", with: "-")
         let url = FileManager.default.temporaryDirectory.appendingPathComponent(
             "sxm-quicklook-\(sanitizedBase)-\(UUID().uuidString).png",
@@ -1276,7 +1275,7 @@ public final class ImageViewerController {
         return url
     }
 
-    private func quickLookRenderOptions(for file: SXMMetadata) -> RenderOptions {
+    internal func quickLookRenderOptions(for file: SXMMetadata) -> RenderOptions {
         let usesCurrentSelection = selection?.selectedID == file.id
             && !selectedChannel.isEmpty
             && file.channels.contains(where: { $0.name == selectedChannel })
@@ -1286,8 +1285,8 @@ public final class ImageViewerController {
                 direction: selectedDirection,
                 processing: selectedProcessing,
                 palette: selectedPalette,
-                vmin: scaleMin,
-                vmax: scaleMax,
+                vmin: scaleLocked ? scaleMin : nil,
+                vmax: scaleLocked ? scaleMax : nil,
                 invert: invertPalette
             )
         }
@@ -1694,15 +1693,19 @@ public final class ImageViewerController {
         let newDesc = Self.displayUnitDescription(newUnit) ?? "unitless"
         isScaleLockedAcrossFiles = false
         lockedScaleUnit = nil
-        scalePreset = .full
-        scaleLocked = false
-        scaleMin = nil
-        scaleMax = nil
+        resetScaleState()
         dataset?.presentToast(
             title: "Scale lock cleared",
             message: "Channel unit changed from \(oldDesc) to \(newDesc).",
             severity: .warning
         )
+    }
+
+    private func resetScaleState() {
+        scalePreset = .full
+        scaleLocked = false
+        scaleMin = nil
+        scaleMax = nil
     }
 
     private static func physicalUnitsMatch(_ lhs: String?, _ rhs: String?) -> Bool {

@@ -333,9 +333,20 @@ extension ThumbnailCard where ContextMenuContent == EmptyView {
     }
 }
 
-private struct GridThumbnailMarkerOverlay: View {
+internal struct GridThumbnailMarkerOverlay: View {
+    @Environment(\.colorScheme) private var colorScheme
     let markers: [SpectroscopyMarker]
     let imageAspect: CGSize
+
+    internal static func badgeColors(
+        for style: SpectrumVisualStyle,
+        colorScheme: ColorScheme
+    ) -> (fill: Color, foreground: Color) {
+        (
+            fill: spectrumColor(style, for: colorScheme),
+            foreground: spectrumContrastForeground(style, for: colorScheme)
+        )
+    }
 
     var body: some View {
         GeometryReader { proxy in
@@ -345,21 +356,18 @@ private struct GridThumbnailMarkerOverlay: View {
                     x: rect.minX + marker.normalizedPosition.x * rect.width,
                     y: rect.minY + marker.normalizedPosition.y * rect.height
                 )
-                let fillColor = Color(
-                    .sRGB,
-                    red: marker.visualStyle.color.normalizedRed,
-                    green: marker.visualStyle.color.normalizedGreen,
-                    blue: marker.visualStyle.color.normalizedBlue,
-                    opacity: 1
+                let colors = Self.badgeColors(
+                    for: marker.visualStyle,
+                    colorScheme: colorScheme
                 )
                 ZStack {
                     Circle()
-                        .fill(fillColor)
+                        .fill(colors.fill)
                     Circle()
                         .stroke(Color.white, lineWidth: 1.5)
                     Text("\(marker.displayIndex)")
                         .font(AppTheme.Typography.plotAxis.weight(.bold))
-                        .foregroundStyle(Color.white)
+                        .foregroundStyle(colors.foreground)
                         .minimumScaleFactor(0.7)
                         .lineLimit(1)
                         .padding(1)

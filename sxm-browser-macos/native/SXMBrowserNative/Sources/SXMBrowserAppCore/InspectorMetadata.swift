@@ -554,7 +554,7 @@ public struct SXMCardSummary: Equatable, Sendable {
     ) -> String {
         guard value.isFinite else { return "—" }
         let suffix = unit.isEmpty ? "" : " \(unit)"
-        if value == 0 || abs(value) < 1e-18 {
+        if value == 0 {
             return "0\(suffix)"
         }
         let absValue = abs(value)

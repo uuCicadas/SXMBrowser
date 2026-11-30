@@ -193,6 +193,8 @@ public final class RenderCoordinator {
 
     private struct ActiveContext {
         let fileID: SXMMetadata.ID
+        let modifiedTime: Date
+        let standardizedPath: String
         var configuration: SelectedRenderConfiguration
     }
 
@@ -208,6 +210,7 @@ public final class RenderCoordinator {
 
     private struct ProcessedRenderCache: Sendable {
         let key: ProcessedRenderKey<SXMMetadata.ID>
+        let standardizedPath: String
         let payload: ProcessedPayload
         var histogram: CachedHistogram?
     }
@@ -215,6 +218,7 @@ public final class RenderCoordinator {
     private enum ProcessedEntry {
         case loading(
             key: ProcessedRenderKey<SXMMetadata.ID>,
+            standardizedPath: String,
             token: UUID,
             task: Task<ProcessedPayload, any Error>
         )
@@ -222,10 +226,19 @@ public final class RenderCoordinator {
 
         var key: ProcessedRenderKey<SXMMetadata.ID> {
             switch self {
-            case .loading(let key, _, _):
+            case .loading(let key, _, _, _):
                 key
             case .ready(let cache):
                 cache.key
+            }
+        }
+
+        var standardizedPath: String {
+            switch self {
+            case .loading(_, let path, _, _):
+                path
+            case .ready(let cache):
+                cache.standardizedPath
             }
         }
     }
@@ -247,6 +260,7 @@ public final class RenderCoordinator {
     private var activeContext: ActiveContext?
     private var processedEntry: ProcessedEntry?
     private var frame: CoordinatorRenderedFrame?
+    private var frameStandardizedPath: String?
     private var processingCompletionTask: Task<Void, Never>?
     private var imageTask: Task<Void, Never>?
     private var histogramTask: Task<Void, Never>?
@@ -288,12 +302,14 @@ public final class RenderCoordinator {
     }
 
     public func beginDataset(revision: UUID = UUID()) {
+        let departingRevision = renderRequestGate.datasetRevision
         imageTask?.cancel()
         imageTask = nil
         cancelHistogram()
         cancelAndDiscardProcessing()
         activeContext = nil
         frame = nil
+        frameStandardizedPath = nil
 
         renderRequestGate.beginNewDataset(revision: revision)
         histogramRequestGate.beginNewDataset(revision: revision)
@@ -301,7 +317,7 @@ public final class RenderCoordinator {
         let previousCache = matrixCache
         matrixCache = makeMatrixCache()
         Task {
-            await previousCache.clear()
+            await previousCache.invalidate(datasetRevision: departingRevision)
         }
         onEvent?(.cleared)
     }
@@ -314,15 +330,20 @@ public final class RenderCoordinator {
         imageTask?.cancel()
         imageTask = nil
 
+        let standardizedPath = file.path.standardizedFileURL.path
         activeContext = ActiveContext(
             fileID: file.id,
+            modifiedTime: file.modifiedTime,
+            standardizedPath: standardizedPath,
             configuration: configuration
         )
         let request = renderRequestGate.begin(
             fileID: file.id,
+            modifiedTime: file.modifiedTime,
             configuration: configuration
         )
         frame = nil
+        frameStandardizedPath = nil
         onEvent?(
             .started(
                 request: request,
@@ -339,10 +360,14 @@ public final class RenderCoordinator {
         switch processedEntry {
         case .ready(let cache) where cache.key == processedKey:
             startImageRender(for: processedKey)
-        case .loading(let key, _, _) where key == processedKey:
+        case .loading(let key, _, _, _) where key == processedKey:
             break
         default:
-            startProcessing(for: processedKey, file: file)
+            startProcessing(
+                for: processedKey,
+                standardizedPath: standardizedPath,
+                file: file
+            )
         }
 
         return request
@@ -379,8 +404,20 @@ public final class RenderCoordinator {
 
         if clearFrame {
             frame = nil
+            frameStandardizedPath = nil
             onEvent?(.cleared)
         }
+    }
+
+    public func invalidate(forStandardizedPath path: String) async {
+        await invalidate(forStandardizedPaths: [path])
+    }
+
+    public func invalidate(forStandardizedPaths paths: [String]) async {
+        let pathSet = Set(paths)
+        guard !pathSet.isEmpty else { return }
+        invalidateCachedStateSynchronously(forStandardizedPaths: pathSet)
+        await matrixCache.removeEntries(forStandardizedPaths: pathSet)
     }
 
     public func discardProcessedData() {
@@ -419,9 +456,46 @@ public final class RenderCoordinator {
     public func removeMatrixEntries(
         forStandardizedPath path: String
     ) {
+        invalidateCachedStateSynchronously(forStandardizedPaths: [path])
         let cache = matrixCache
         Task {
             await cache.removeEntries(forStandardizedPath: path)
+        }
+    }
+
+    private func invalidateCachedStateSynchronously(
+        forStandardizedPaths pathSet: Set<String>
+    ) {
+        guard !pathSet.isEmpty else { return }
+        let matchesActive = activeContext.map {
+            pathSet.contains($0.standardizedPath)
+        } ?? false
+        let matchesFrame = frameStandardizedPath.map {
+            pathSet.contains($0)
+        } ?? false
+        let matchesProcessed = processedEntry.map {
+            pathSet.contains($0.standardizedPath)
+        } ?? false
+
+        if matchesProcessed {
+            if matchesActive || matchesFrame {
+                imageTask?.cancel()
+                imageTask = nil
+                cancelHistogram()
+            }
+            cancelAndDiscardProcessing()
+        }
+        if matchesActive || matchesFrame {
+            imageTask?.cancel()
+            imageTask = nil
+            cancelHistogram()
+            renderRequestGate.invalidate()
+            activeContext = nil
+            if frame != nil || matchesFrame {
+                frame = nil
+                frameStandardizedPath = nil
+                onEvent?(.cleared)
+            }
         }
     }
 
@@ -451,6 +525,7 @@ public final class RenderCoordinator {
 
     private func startProcessing(
         for key: ProcessedRenderKey<SXMMetadata.ID>,
+        standardizedPath: String,
         file: SXMMetadata
     ) {
         cancelAndDiscardProcessing()
@@ -458,6 +533,7 @@ public final class RenderCoordinator {
         let task = makeProcessedTask(for: key, file: file)
         processedEntry = .loading(
             key: key,
+            standardizedPath: standardizedPath,
             token: token,
             task: task
         )
@@ -567,6 +643,7 @@ public final class RenderCoordinator {
     ) {
         guard case let .loading(
             currentKey,
+            currentPath,
             currentToken,
             _
         ) = processedEntry,
@@ -581,6 +658,7 @@ public final class RenderCoordinator {
             processedEntry = .ready(
                 ProcessedRenderCache(
                     key: key,
+                    standardizedPath: currentPath,
                     payload: payload,
                     histogram: nil
                 )
@@ -721,6 +799,7 @@ public final class RenderCoordinator {
                 automaticScaleMax: automaticScale?.vmax
             )
             frame = rendered
+            frameStandardizedPath = currentContext.standardizedPath
             imageTask = nil
             onEvent?(.imageReady(rendered))
         }
@@ -769,6 +848,7 @@ public final class RenderCoordinator {
 
         let request = histogramRequestGate.begin(
             fileID: fileID,
+            modifiedTime: context.modifiedTime,
             configuration: context.configuration
         )
         let matrix = cache.payload.processed
@@ -910,6 +990,7 @@ public final class RenderCoordinator {
         cancelHistogram()
         activeContext = nil
         frame = nil
+        frameStandardizedPath = nil
         onEvent?(
             .failed(
                 RenderFailure(
@@ -930,7 +1011,7 @@ public final class RenderCoordinator {
     private func cancelAndDiscardLoadingOnly() {
         processingCompletionTask?.cancel()
         processingCompletionTask = nil
-        if case .loading(_, _, let task) = processedEntry {
+        if case .loading(_, _, _, let task) = processedEntry {
             task.cancel()
             processedEntry = nil
         }
@@ -939,7 +1020,7 @@ public final class RenderCoordinator {
     private func cancelAndDiscardProcessing() {
         processingCompletionTask?.cancel()
         processingCompletionTask = nil
-        if case .loading(_, _, let task) = processedEntry {
+        if case .loading(_, _, _, let task) = processedEntry {
             task.cancel()
         }
         processedEntry = nil

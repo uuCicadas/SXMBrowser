@@ -228,3 +228,14 @@ func frequencyShiftBoundsIgnoresNonFiniteHandlesConstantsEmptyAndCancellation() 
     }
     #expect(didThrowCancellation)
 }
+
+@Test
+func formattedSIFormatsSubAttoValuesScientificallyWhileKeepingZeroAsZero() {
+    #expect(SXMCardSummary.formattedSI(0, unit: "A") == "0 A")
+    #expect(SXMCardSummary.formattedSI(-0.0, unit: "A") == "0 A")
+    #expect(SXMCardSummary.formattedSI(0, unit: "") == "0")
+    #expect(SXMCardSummary.formattedSI(1e-19, unit: "A") == "1.00E-19 A")
+    #expect(SXMCardSummary.formattedSI(-2.5e-21, unit: "") == "-2.50E-21")
+    #expect(SXMCardSummary.formattedSI(5e-16, unit: "A") == "5.00E-16 A")
+    #expect(SXMCardSummary.formattedSI(1e-15, unit: "A") == "1 fA")
+}

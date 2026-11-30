@@ -33,7 +33,7 @@ public struct DeletedFileUndoSnapshot: Sendable {
 }
 
 @MainActor
-private final class DeletionHistoryBatch {
+private final class DeletionHistoryBatch: NSObject {
     let expectedSessionID: UUID?
     let historyGeneration: UInt64
     var snapshots: [DeletedFileUndoSnapshot]
@@ -46,6 +46,7 @@ private final class DeletionHistoryBatch {
         self.expectedSessionID = expectedSessionID
         self.historyGeneration = historyGeneration
         self.snapshots = snapshots
+        super.init()
     }
 }
 
@@ -70,6 +71,7 @@ public final class TagAndDeletionController {
     @ObservationIgnored public var fallbackUndoManager = UndoManager()
     @ObservationIgnored private var undoHistoryGeneration: UInt64 = 0
     @ObservationIgnored private var installedHeadlessUndoHook = false
+    @ObservationIgnored private var retainedUndoBatches: [DeletionHistoryBatch] = []
 
     public var activeUndoManager: UndoManager? {
         dataset.hostWindow?.undoManager ?? fallbackUndoManager
@@ -114,6 +116,7 @@ public final class TagAndDeletionController {
     internal func clearUndoHistory() {
         undoHistoryGeneration &+= 1
         fallbackUndoManager.removeAllActions()
+        retainedUndoBatches.removeAll()
         if installedHeadlessUndoHook {
             dataset.onUndoLastDeletionRequested = nil
             installedHeadlessUndoHook = false
@@ -838,6 +841,10 @@ public final class TagAndDeletionController {
         }.value
 
         guard dataset.currentSessionID == expectedSessionID else {
+            if let existingBatch {
+                existingBatch.snapshots = []
+                removeUndoRegistration(for: existingBatch, from: undoManager)
+            }
             return
         }
 
@@ -858,7 +865,10 @@ public final class TagAndDeletionController {
         }
 
         guard !trashedIDs.isEmpty else {
-            existingBatch?.snapshots = []
+            if let existingBatch {
+                existingBatch.snapshots = []
+                removeUndoRegistration(for: existingBatch, from: undoManager)
+            }
             dataset.status = outcome.failedNames.isEmpty
                 ? "No files deleted."
                 : "Could not delete \(outcome.failedNames.count) files."
@@ -902,6 +912,10 @@ public final class TagAndDeletionController {
             expectedSessionID: expectedSessionID
         )
         guard dataset.currentSessionID == expectedSessionID else {
+            if let existingBatch {
+                existingBatch.snapshots = []
+                removeUndoRegistration(for: existingBatch, from: undoManager)
+            }
             return
         }
 
@@ -923,7 +937,12 @@ public final class TagAndDeletionController {
         let undoable: Bool
         if let existingBatch {
             existingBatch.snapshots = undoSnapshots
-            undoable = !undoSnapshots.isEmpty && undoManager != nil
+            if undoSnapshots.isEmpty {
+                removeUndoRegistration(for: existingBatch, from: undoManager)
+                undoable = false
+            } else {
+                undoable = undoManager != nil
+            }
         } else if !undoSnapshots.isEmpty, let undoManager {
             let batch = DeletionHistoryBatch(
                 expectedSessionID: expectedSessionID,
@@ -969,13 +988,28 @@ public final class TagAndDeletionController {
         }
     }
 
+    private func retainUndoBatch(_ batch: DeletionHistoryBatch) {
+        if !retainedUndoBatches.contains(where: { $0 === batch }) {
+            retainedUndoBatches.append(batch)
+        }
+    }
+
+    private func removeUndoRegistration(
+        for batch: DeletionHistoryBatch,
+        from undoManager: UndoManager?
+    ) {
+        undoManager?.removeAllActions(withTarget: batch)
+        retainedUndoBatches.removeAll { $0 === batch }
+    }
+
     private func registerUndo(
         for batch: DeletionHistoryBatch,
         on undoManager: UndoManager
     ) {
-        undoManager.registerUndo(withTarget: self) { controller in
+        retainUndoBatch(batch)
+        undoManager.registerUndo(withTarget: batch) { [weak self] registeredBatch in
             MainActor.assumeIsolated {
-                controller.handleUndo(batch: batch, on: undoManager)
+                self?.handleUndo(batch: registeredBatch, on: undoManager)
             }
         }
         undoManager.setActionName(
@@ -989,9 +1023,10 @@ public final class TagAndDeletionController {
         for batch: DeletionHistoryBatch,
         on undoManager: UndoManager
     ) {
-        undoManager.registerUndo(withTarget: self) { controller in
+        retainUndoBatch(batch)
+        undoManager.registerUndo(withTarget: batch) { [weak self] registeredBatch in
             MainActor.assumeIsolated {
-                controller.handleRedo(batch: batch, on: undoManager)
+                self?.handleRedo(batch: registeredBatch, on: undoManager)
             }
         }
         undoManager.setActionName(
@@ -1033,7 +1068,8 @@ public final class TagAndDeletionController {
             await self.executeUndo(
                 batch: batch,
                 operationID: operationID,
-                suppressionTokens: suppressionTokens
+                suppressionTokens: suppressionTokens,
+                undoManager: undoManager
             )
         }
     }
@@ -1082,7 +1118,8 @@ public final class TagAndDeletionController {
     private func executeUndo(
         batch: DeletionHistoryBatch,
         operationID: UUID,
-        suppressionTokens: [String: UUID]
+        suppressionTokens: [String: UUID],
+        undoManager: UndoManager
     ) async {
         defer {
             finishDeleteOperation(id: operationID, suppressionTokens: suppressionTokens)
@@ -1113,12 +1150,15 @@ public final class TagAndDeletionController {
 
         guard undoHistoryGeneration == batch.historyGeneration,
               dataset.currentSessionID == batch.expectedSessionID else {
+            batch.snapshots = []
+            removeUndoRegistration(for: batch, from: undoManager)
             return
         }
 
         let restoredSnapshots = moveOutcome.restored
         guard !restoredSnapshots.isEmpty else {
             batch.snapshots = []
+            removeUndoRegistration(for: batch, from: undoManager)
             let message = moveOutcome.failedDetails.joined(separator: "; ")
             dataset.status = "Could not restore deleted files."
             _ = dataset.presentBanner(

@@ -128,15 +128,18 @@ public struct SelectedRenderConfiguration: Hashable, Sendable {
 public struct ProcessedRenderKey<ID: Hashable & Sendable>: Hashable, Sendable {
     public let datasetRevision: UUID
     public let fileID: ID
+    public let modifiedTime: Date?
     public let configuration: ProcessedRenderConfiguration
 
     public init(
         datasetRevision: UUID,
         fileID: ID,
+        modifiedTime: Date? = nil,
         configuration: ProcessedRenderConfiguration
     ) {
         self.datasetRevision = datasetRevision
         self.fileID = fileID
+        self.modifiedTime = modifiedTime
         self.configuration = configuration
     }
 }
@@ -148,17 +151,20 @@ public struct RequestIdentity<
     public let requestID: UUID
     public let datasetRevision: UUID
     public let fileID: ID
+    public let modifiedTime: Date?
     public let configuration: Configuration
 
     public init(
         requestID: UUID = UUID(),
         datasetRevision: UUID,
         fileID: ID,
+        modifiedTime: Date? = nil,
         configuration: Configuration
     ) {
         self.requestID = requestID
         self.datasetRevision = datasetRevision
         self.fileID = fileID
+        self.modifiedTime = modifiedTime
         self.configuration = configuration
     }
 
@@ -166,6 +172,7 @@ public struct RequestIdentity<
         ProcessedRenderKey(
             datasetRevision: datasetRevision,
             fileID: fileID,
+            modifiedTime: modifiedTime,
             configuration: configuration.processed
         )
     }
@@ -185,6 +192,7 @@ public struct RequestGate<
 
     public mutating func begin(
         fileID: ID,
+        modifiedTime: Date? = nil,
         configuration: SelectedRenderConfiguration,
         requestID: UUID = UUID()
     ) -> RequestIdentity<ID, Configuration> {
@@ -192,6 +200,7 @@ public struct RequestGate<
             requestID: requestID,
             datasetRevision: datasetRevision,
             fileID: fileID,
+            modifiedTime: modifiedTime,
             configuration: Configuration.configuration(from: configuration)
         )
         activeRequest = request

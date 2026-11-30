@@ -188,6 +188,11 @@ public final class DatasetSessionController {
             }
         }
     }
+    public internal(set) var isReconciling = false {
+        didSet {
+            onMenuStateInvalidated?()
+        }
+    }
     public var metadataImportWorkflow: MetadataImportWorkflow? {
         didSet {
             onMenuStateInvalidated?()
@@ -327,6 +332,16 @@ public final class DatasetSessionController {
             || isMetadataTransferInFlight
             || metadataImportWorkflow != nil
             || isDeletingFiles
+            || isReconciling
+            || reconcileTask != nil
+    }
+
+    private var hasBlockingMetadataActivityForReconcile: Bool {
+        isMetadataMutationInFlight
+            || isDeletingFiles
+            || tagAndDeletion?.activeDeleteOperationID != nil
+            || isMetadataTransferInFlight
+            || metadataImportWorkflow != nil
     }
 
     public var canModifyTags: Bool {
@@ -1114,6 +1129,7 @@ public final class DatasetSessionController {
         reconcileTask?.cancel()
         reconcileTask = nil
         reconcileTaskID = nil
+        isReconciling = false
         hasDeferredReconciliation = false
         deferredReconciliationFromWatcher = true
         folderWatcher.stop()
@@ -2052,6 +2068,7 @@ public final class DatasetSessionController {
         scanTask = nil
         reconcileTask = nil
         reconcileTaskID = nil
+        isReconciling = false
         metadataMutationTask = nil
         metadataMutationID = nil
         filenameSearchTask = nil
@@ -2174,11 +2191,7 @@ public final class DatasetSessionController {
               let expectedSessionID = currentSessionID else {
             return
         }
-        if isMetadataMutationInFlight
-            || isDeletingFiles
-            || tagAndDeletion?.activeDeleteOperationID != nil
-            || isMetadataTransferInFlight
-            || metadataImportWorkflow != nil
+        if hasBlockingMetadataActivityForReconcile
             || reconcileTask != nil {
             deferReconciliation(fromWatcher: fromWatcher)
             return
@@ -2197,6 +2210,7 @@ public final class DatasetSessionController {
         let spectroscopyParser = self.spectroscopyParser
         let taskID = UUID()
         reconcileTaskID = taskID
+        isReconciling = true
 
         reconcileTask = Task { [weak self] in
             guard let self else { return }
@@ -2204,6 +2218,7 @@ public final class DatasetSessionController {
                 if self.reconcileTaskID == taskID {
                     self.reconcileTaskID = nil
                     self.reconcileTask = nil
+                    self.isReconciling = false
                     self.flushDeferredReconciliationIfNeeded()
                 }
             }
@@ -2231,24 +2246,15 @@ public final class DatasetSessionController {
                     return
                 }
 
-                self.folderWatcher.consumeApproved(canonicalKeys: diff.consumedApprovedKeys)
-                if !diff.unapprovedCandidateURLs.isEmpty {
-                    self.folderWatcher.enqueueCandidateURLs(diff.unapprovedCandidateURLs)
-                }
-                self.knownFileSizesByKey = diff.nextKnownSizesByKey
-
-                let issuesChanged = diff.nextScanIssues != self.scanIssues
-                guard diff.hasChanges || issuesChanged else {
+                if self.hasBlockingMetadataActivityForReconcile
+                    || self.datasetInventoryRevisionID != expectedInventoryRevID {
+                    self.deferReconciliation(fromWatcher: fromWatcher)
                     return
                 }
 
-                if self.isMetadataMutationInFlight
-                    || self.isDeletingFiles
-                    || self.tagAndDeletion?.activeDeleteOperationID != nil
-                    || self.isMetadataTransferInFlight
-                    || self.metadataImportWorkflow != nil
-                    || self.datasetInventoryRevisionID != expectedInventoryRevID {
-                    self.deferReconciliation(fromWatcher: fromWatcher)
+                let issuesChanged = diff.nextScanIssues != self.scanIssues
+                guard diff.hasChanges || issuesChanged else {
+                    self.commitWatcherAndKnownSizes(from: diff)
                     return
                 }
 
@@ -2288,14 +2294,28 @@ public final class DatasetSessionController {
                       self.currentSessionID == expectedSessionID else {
                     return
                 }
-                if self.isMetadataMutationInFlight
-                    || self.isDeletingFiles
-                    || self.tagAndDeletion?.activeDeleteOperationID != nil
-                    || self.isMetadataTransferInFlight
-                    || self.metadataImportWorkflow != nil
+                if self.hasBlockingMetadataActivityForReconcile
                     || self.datasetInventoryRevisionID != expectedInventoryRevID {
                     self.deferReconciliation(fromWatcher: fromWatcher)
                     return
+                }
+
+                let invalidatedSXMPaths = diff.modifiedSXMPaths + diff.removedSXMPaths
+                if !invalidatedSXMPaths.isEmpty {
+                    await self.viewer?.renderCoordinator.invalidate(
+                        forStandardizedPaths: invalidatedSXMPaths
+                    )
+                    try Task.checkCancellation()
+                    guard self.reconcileTaskID == taskID,
+                          self.datasetLoadState == .ready,
+                          self.currentSessionID == expectedSessionID else {
+                        return
+                    }
+                    if self.hasBlockingMetadataActivityForReconcile
+                        || self.datasetInventoryRevisionID != expectedInventoryRevID {
+                        self.deferReconciliation(fromWatcher: fromWatcher)
+                        return
+                    }
                 }
 
                 if let updatedSession = rebuiltSession {
@@ -2305,9 +2325,9 @@ public final class DatasetSessionController {
                     self.activeDatasetSession = updatedSession
                 }
 
-                let invalidatedSXMPaths = diff.modifiedSXMPaths + diff.removedSXMPaths
+                self.commitWatcherAndKnownSizes(from: diff)
+
                 for path in invalidatedSXMPaths {
-                    self.viewer?.renderCoordinator.removeMatrixEntries(forStandardizedPath: path)
                     self.viewer?.removeFrequencyShiftBoundsEntries(forStandardizedPath: path)
                 }
                 if !invalidatedSXMPaths.isEmpty {
@@ -2368,6 +2388,14 @@ public final class DatasetSessionController {
                 self.status = "Folder refresh failed: \(error.localizedDescription)"
             }
         }
+    }
+
+    private func commitWatcherAndKnownSizes(from diff: ReconcileScanDiff) {
+        folderWatcher.consumeApproved(canonicalKeys: diff.consumedApprovedKeys)
+        if !diff.unapprovedCandidateURLs.isEmpty {
+            folderWatcher.enqueueCandidateURLs(diff.unapprovedCandidateURLs)
+        }
+        knownFileSizesByKey = diff.nextKnownSizesByKey
     }
 
     private struct ReconcileTypePassResult<Item: Sendable>: Sendable {

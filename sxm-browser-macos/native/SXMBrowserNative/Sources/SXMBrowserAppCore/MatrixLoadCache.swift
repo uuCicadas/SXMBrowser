@@ -167,15 +167,22 @@ public actor MatrixLoadCache {
     }
 
     public func removeEntries(forStandardizedPath path: String) {
-        removeEntries(forStandardizedPath: path, from: cache)
-        removeEntries(forStandardizedPath: path, from: ephemeralCache)
+        removeEntries(forStandardizedPaths: [path])
+    }
 
-        let matchingLoads = inFlight.filter {
-            $0.key.standardizedPath == path
+    public func removeEntries(forStandardizedPaths paths: Set<String>) {
+        guard !paths.isEmpty else { return }
+        invalidateEntries(cancelInFlight: true) { key in
+            paths.contains(key.standardizedPath)
         }
-        for (key, entry) in matchingLoads {
-            inFlight.removeValue(forKey: key)
-            entry.task.cancel()
+    }
+
+    public func invalidate(
+        datasetRevision: UUID,
+        cancelInFlight: Bool = true
+    ) {
+        invalidateEntries(cancelInFlight: cancelInFlight) { key in
+            key.datasetRevision == datasetRevision
         }
     }
 
@@ -217,13 +224,31 @@ public actor MatrixLoadCache {
         }
     }
 
-    private func removeEntries(
-        forStandardizedPath path: String,
-        from targetCache: ByteLRUCache<MatrixCacheKey, Matrix>
+    private func invalidateEntries(
+        cancelInFlight: Bool,
+        where shouldInvalidate: (MatrixCacheKey) -> Bool
     ) {
-        let matchingKeys = targetCache.keysFromLeastToMostRecent.filter {
-            $0.standardizedPath == path
+        removeEntries(from: cache, where: shouldInvalidate)
+        removeEntries(from: ephemeralCache, where: shouldInvalidate)
+
+        let matchingLoads = inFlight.filter {
+            shouldInvalidate($0.key)
         }
+        for (key, entry) in matchingLoads {
+            inFlight.removeValue(forKey: key)
+            if cancelInFlight {
+                entry.task.cancel()
+            }
+        }
+    }
+
+    private func removeEntries(
+        from targetCache: ByteLRUCache<MatrixCacheKey, Matrix>,
+        where shouldRemove: (MatrixCacheKey) -> Bool
+    ) {
+        let matchingKeys = targetCache.keysFromLeastToMostRecent.filter(
+            shouldRemove
+        )
         for key in matchingKeys {
             targetCache.removeValue(forKey: key)
         }
