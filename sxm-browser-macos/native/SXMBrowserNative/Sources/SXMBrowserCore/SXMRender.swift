@@ -47,6 +47,8 @@ public enum SXMRenderer {
             return try lineDifferentiate(matrix, cancellation: cancellation)
         case .planeLinear:
             return try planeLinearFit(matrix, cancellation: cancellation)
+        case .gwyddionMeanPlane:
+            return try gwyddionMeanPlaneLevel(matrix, cancellation: cancellation)
         }
     }
 
@@ -761,25 +763,31 @@ private func lineMeanSubtract(
     var output = matrix
     for y in 0..<matrix.height {
         try cancellation.check()
-        var sum = 0.0
+        var referenceHeight: Double?
+        var sumDZ = 0.0
         var count = 0.0
         for x in 0..<matrix.width {
             if x.isMultiple(of: 4_096) {
                 try cancellation.check()
             }
             let value = matrix[x, y]
-            if value.isFinite {
-                sum += Double(value)
-                count += 1
-            }
+            guard value.isFinite else { continue }
+            let z = Double(value)
+            if referenceHeight == nil { referenceHeight = z }
+            sumDZ += z - referenceHeight!
+            count += 1
         }
-        guard count > 0 else { continue }
-        let mean = Float(sum / count)
+        guard count > 0, let referenceHeight else { continue }
+        let meanOffset = sumDZ / count
         for x in 0..<matrix.width {
             if x.isMultiple(of: 4_096) {
                 try cancellation.check()
             }
-            output[x, y] = matrix[x, y] - mean
+            let value = matrix[x, y]
+            guard value.isFinite else { continue }
+            // Keep subtraction in Double relative to referenceHeight so small
+            // residuals are not erased above a large constant offset.
+            output[x, y] = Float((Double(value) - referenceHeight) - meanOffset)
         }
     }
     return output
@@ -787,8 +795,9 @@ private func lineMeanSubtract(
 
 private struct RowLinearRegression {
     let slope: Double
-    let intercept: Double
     let meanX: Double
+    let referenceHeight: Double
+    let meanDZ: Double
 }
 
 private func rowLinearRegression(
@@ -796,32 +805,85 @@ private func rowLinearRegression(
     row y: Int,
     cancellation: CancellationCheckpoint
 ) throws -> RowLinearRegression? {
+    var referenceHeight: Double?
     var valid = 0.0
-    var sx = 0.0
-    var sy = 0.0
-    var sxx = 0.0
-    var sxy = 0.0
+    var sumX = 0.0
+    var sumDZ = 0.0
     for x in 0..<matrix.width {
         if x.isMultiple(of: 4_096) {
             try cancellation.check()
         }
         let value = matrix[x, y]
-        if value.isFinite {
-            let dx = Double(x)
-            let dy = Double(value)
-            valid += 1
-            sx += dx
-            sy += dy
-            sxx += dx * dx
-            sxy += dx * dy
+        guard value.isFinite else { continue }
+        let z = Double(value)
+        if referenceHeight == nil { referenceHeight = z }
+        valid += 1
+        sumX += Double(x)
+        sumDZ += z - referenceHeight!
+    }
+    guard valid >= 2, let referenceHeight else { return nil }
+    let meanX = sumX / valid
+    let meanDZ = sumDZ / valid
+
+    // Center both coordinates and heights before accumulating normal sums to
+    // prevent catastrophic cancellation above large baseline offsets.
+    var sxx = 0.0
+    var sxz = 0.0
+    for x in 0..<matrix.width {
+        if x.isMultiple(of: 4_096) {
+            try cancellation.check()
+        }
+        let value = matrix[x, y]
+        guard value.isFinite else { continue }
+        let dx = Double(x) - meanX
+        let dz = (Double(value) - referenceHeight) - meanDZ
+        sxx += dx * dx
+        sxz += dx * dz
+    }
+    guard sxx > 0 else { return nil }
+    return RowLinearRegression(
+        slope: sxz / sxx,
+        meanX: meanX,
+        referenceHeight: referenceHeight,
+        meanDZ: meanDZ
+    )
+}
+
+private func subtractRowLinearFit(
+    _ matrix: Matrix,
+    preserveMean: Bool,
+    cancellation: CancellationCheckpoint
+) throws -> Matrix {
+    var output = matrix
+
+    for y in 0..<matrix.height {
+        try cancellation.check()
+        guard let fit = try rowLinearRegression(
+            matrix: matrix,
+            row: y,
+            cancellation: cancellation
+        ) else {
+            continue
+        }
+        for x in 0..<matrix.width {
+            if x.isMultiple(of: 4_096) {
+                try cancellation.check()
+            }
+            let value = matrix[x, y]
+            guard value.isFinite else { continue }
+            let tilt = fit.slope * (Double(x) - fit.meanX)
+            if preserveMean {
+                // Keep subtraction in Double so slope removal preserves the
+                // row mean without Float pre-rounding error.
+                output[x, y] = Float(Double(value) - tilt)
+            } else {
+                // Subtract relative to referenceHeight in Double so small residuals
+                // are not rounded away above a large constant offset.
+                output[x, y] = Float((Double(value) - fit.referenceHeight) - (fit.meanDZ + tilt))
+            }
         }
     }
-    guard valid >= 2 else { return nil }
-    let denominator = valid * sxx - sx * sx
-    let slope = abs(denominator) < .ulpOfOne ? 0 : (valid * sxy - sx * sy) / denominator
-    let intercept = (sy - slope * sx) / valid
-    let meanX = sx / valid
-    return RowLinearRegression(slope: slope, intercept: intercept, meanX: meanX)
+    return output
 }
 
 /// Removes each scan line's least-squares slope and intercept using finite samples.
@@ -829,52 +891,15 @@ private func lineLinearFit(
     _ matrix: Matrix,
     cancellation: CancellationCheckpoint
 ) throws -> Matrix {
-    var output = matrix
-
-    for y in 0..<matrix.height {
-        try cancellation.check()
-        guard let fit = try rowLinearRegression(
-            matrix: matrix,
-            row: y,
-            cancellation: cancellation
-        ) else {
-            continue
-        }
-        for x in 0..<matrix.width {
-            if x.isMultiple(of: 4_096) {
-                try cancellation.check()
-            }
-            // Subtract before narrowing so a small residual is not rounded away
-            // when the original signal has a much larger constant offset.
-            output[x, y] = Float(Double(matrix[x, y]) - (fit.slope * Double(x) + fit.intercept))
-        }
-    }
-    return output
+    try subtractRowLinearFit(matrix, preserveMean: false, cancellation: cancellation)
 }
 
+/// Removes each scan line's least-squares slope while preserving its finite mean.
 private func lineSlopeSubtract(
     _ matrix: Matrix,
     cancellation: CancellationCheckpoint
 ) throws -> Matrix {
-    var output = matrix
-
-    for y in 0..<matrix.height {
-        try cancellation.check()
-        guard let fit = try rowLinearRegression(
-            matrix: matrix,
-            row: y,
-            cancellation: cancellation
-        ) else {
-            continue
-        }
-        for x in 0..<matrix.width {
-            if x.isMultiple(of: 4_096) {
-                try cancellation.check()
-            }
-            output[x, y] = matrix[x, y] - Float(fit.slope * (Double(x) - fit.meanX))
-        }
-    }
-    return output
+    try subtractRowLinearFit(matrix, preserveMean: true, cancellation: cancellation)
 }
 
 private func lineDifferentiate(
@@ -890,18 +915,15 @@ private func lineDifferentiate(
                 try cancellation.check()
             }
             let current = matrix[x, y]
-            guard current.isFinite else {
-                output[x, y] = .nan
-                continue
-            }
+            guard current.isFinite else { continue }
             let left = x > 0 ? matrix[x - 1, y] : .nan
             let right = x + 1 < matrix.width ? matrix[x + 1, y] : .nan
             if left.isFinite && right.isFinite {
-                output[x, y] = (right - left) / 2
+                output[x, y] = Float((Double(right) - Double(left)) * 0.5)
             } else if right.isFinite {
-                output[x, y] = right - current
+                output[x, y] = Float(Double(right) - Double(current))
             } else if left.isFinite {
-                output[x, y] = current - left
+                output[x, y] = Float(Double(current) - Double(left))
             } else {
                 output[x, y] = 0
             }
@@ -910,13 +932,23 @@ private func lineDifferentiate(
     return output
 }
 
-/// Removes one least-squares plane z = ax + by + c across all finite pixels.
-/// A unique plane requires at least three non-collinear finite samples; otherwise
-/// leave the data unchanged rather than silently choosing a different correction.
-private func planeLinearFit(
+private struct PlaneLinearRegression {
+    let xScale: Double
+    let yScale: Double
+    let referenceHeight: Double
+    let meanX: Double
+    let meanY: Double
+    let meanDZ: Double
+    let slopeX: Double
+    let slopeY: Double
+}
+
+/// Fits one ordinary least-squares plane z = a + bx*x + by*y over finite samples.
+/// A unique plane requires at least three non-collinear finite samples.
+private func fitPlaneRegression(
     _ matrix: Matrix,
     cancellation: CancellationCheckpoint
-) throws -> Matrix {
+) throws -> PlaneLinearRegression? {
     // Normalize coordinates and remove a reference height before accumulating.
     // Centering avoids subtracting large, nearly equal normal-equation terms.
     let xScale = Double(max(1, matrix.width - 1))
@@ -942,10 +974,10 @@ private func planeLinearFit(
             sumZ += z - referenceHeight!
         }
     }
-    guard count >= 3, let referenceHeight else { return matrix }
+    guard count >= 3, let referenceHeight else { return nil }
     let meanX = sumX / count
     let meanY = sumY / count
-    let meanZ = sumZ / count
+    let meanDZ = sumZ / count
 
     var xx = 0.0
     var xy = 0.0
@@ -962,7 +994,7 @@ private func planeLinearFit(
             guard value.isFinite else { continue }
             let dx = Double(x) / xScale - meanX
             let dy = Double(y) / yScale - meanY
-            let dz = (Double(value) - referenceHeight) - meanZ
+            let dz = (Double(value) - referenceHeight) - meanDZ
             xx += dx * dx
             xy += dx * dy
             yy += dy * dy
@@ -974,28 +1006,72 @@ private func planeLinearFit(
     // Relative rank check covers single rows, columns, and arbitrary collinear
     // masks without a height-unit-dependent absolute pivot threshold.
     guard xx > 0, yy > 0,
-          determinant > 64 * Double.ulpOfOne * xx * yy else { return matrix }
+          determinant > 64 * Double.ulpOfOne * xx * yy else { return nil }
     let slopeX = (xz * yy - yz * xy) / determinant
     let slopeY = (yz * xx - xz * xy) / determinant
+    return PlaneLinearRegression(
+        xScale: xScale,
+        yScale: yScale,
+        referenceHeight: referenceHeight,
+        meanX: meanX,
+        meanY: meanY,
+        meanDZ: meanDZ,
+        slopeX: slopeX,
+        slopeY: slopeY
+    )
+}
+
+private func subtractFittedPlane(
+    _ matrix: Matrix,
+    preserveMean: Bool,
+    cancellation: CancellationCheckpoint
+) throws -> Matrix {
+    guard let fit = try fitPlaneRegression(matrix, cancellation: cancellation) else {
+        return matrix
+    }
 
     var output = matrix
     for y in 0..<matrix.height {
         try cancellation.check()
+        let dy = Double(y) / fit.yScale - fit.meanY
         for x in 0..<matrix.width {
             if x.isMultiple(of: 4_096) {
                 try cancellation.check()
             }
             let value = matrix[x, y]
             guard value.isFinite else { continue }
-            let fittedOffset = meanZ
-                + slopeX * (Double(x) / xScale - meanX)
-                + slopeY * (Double(y) / yScale - meanY)
-            // Keep the subtraction in Double: converting the fitted plane to
-            // Float first can erase small residuals above a large baseline.
-            output[x, y] = Float((Double(value) - referenceHeight) - fittedOffset)
+            let tilt = fit.slopeX * (Double(x) / fit.xScale - fit.meanX) + fit.slopeY * dy
+            if preserveMean {
+                // Gwyddion "Level data by mean plane subtraction": remove the
+                // fitted plane tilt around the finite sample centroid (meanX, meanY)
+                // so the original finite mean height is preserved.
+                output[x, y] = Float(Double(value) - tilt)
+            } else {
+                // Keep the subtraction in Double: converting the fitted plane to
+                // Float first can erase small residuals above a large baseline.
+                output[x, y] = Float((Double(value) - fit.referenceHeight) - (fit.meanDZ + tilt))
+            }
         }
     }
     return output
+}
+
+/// Removes one least-squares plane z = ax + by + c across all finite pixels,
+/// zeroing the finite mean height. Leaves underdetermined geometries unchanged.
+private func planeLinearFit(
+    _ matrix: Matrix,
+    cancellation: CancellationCheckpoint
+) throws -> Matrix {
+    try subtractFittedPlane(matrix, preserveMean: false, cancellation: cancellation)
+}
+
+/// Gwyddion "Level data by mean plane subtraction": fits the OLS plane over
+/// finite pixels and subtracts the tilt centered at (meanX, meanY), preserving meanZ.
+private func gwyddionMeanPlaneLevel(
+    _ matrix: Matrix,
+    cancellation: CancellationCheckpoint
+) throws -> Matrix {
+    try subtractFittedPlane(matrix, preserveMean: true, cancellation: cancellation)
 }
 
 private func quickSelectKth(

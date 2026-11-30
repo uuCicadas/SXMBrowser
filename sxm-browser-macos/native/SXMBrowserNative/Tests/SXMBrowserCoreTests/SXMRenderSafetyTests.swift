@@ -233,3 +233,87 @@ func colorizeHighBaselineMatrixPreservesDynamicRangeAndZeroCopyCGImageByteOrder(
     #expect(raw[0] == 59 && raw[1] == 76 && raw[2] == 192 && raw[3] == 255)
     #expect(raw[4] == 180 && raw[5] == 4 && raw[6] == 38 && raw[7] == 255)
 }
+
+@Test
+func processingModePreservesLegacyRawValuesAndExposesDisplayCases() throws {
+    let expectedRawValues: [(ProcessingMode, String)] = [
+        (.raw, "raw"),
+        (.lineMean, "lineMean"),
+        (.lineSlope, "lineSlope"),
+        (.lineLinear, "lineLinear"),
+        (.lineDerivative, "lineDerivative"),
+        (.planeLinear, "planeLinear"),
+        (.gwyddionMeanPlane, "gwyddionMeanPlane"),
+    ]
+    for (mode, raw) in expectedRawValues {
+        #expect(mode.rawValue == raw)
+        let data = try JSONEncoder().encode(mode)
+        let decoded = try JSONDecoder().decode(ProcessingMode.self, from: data)
+        #expect(decoded == mode)
+    }
+
+    #expect(ProcessingMode.displayCases == [.raw, .gwyddionMeanPlane, .planeLinear, .lineLinear])
+    #expect(ProcessingMode.gwyddionMeanPlane.label == "Mean plane (Gwyddion)")
+}
+
+@Test
+func colorizeHandlesGwyddionMeanPlaneHighBaselineTinySpanAndExtremeOutliers() throws {
+    // Mimics Au1110164 Z after Gwyddion mean plane subtraction:
+    // ~ -95 nm offset with ~ 0.35 nm peak-to-peak dynamic range.
+    let baseline: Double = -9.5e-8
+    let matrix = Matrix(
+        width: 3,
+        height: 2,
+        values: [
+            Float(baseline - 1.5e-10), Float(baseline), Float(baseline + 1.5e-10),
+            Float(baseline - 0.5e-10), .nan, Float(baseline + 0.5e-10),
+        ]
+    )
+    let rgba = SXMRenderer.colorize(
+        matrix: matrix,
+        palette: .gray,
+        vmin: nil,
+        vmax: nil,
+        invert: false,
+        transparentMissingValues: true
+    )
+    #expect(Array(rgba[0..<4]) == [0, 0, 0, 255])
+    #expect(abs(Int(rgba[4]) - 128) <= 2)
+    #expect(Array(rgba[8..<12]) == [255, 255, 255, 255])
+    #expect(Array(rgba[16..<20]) == [0, 0, 0, 0])
+
+    // Tiny span (triggers double vDSP path) & extreme finite outliers (float vDSP clip safety).
+    let tinySpan = Matrix(width: 2, height: 1, values: [1e-35, 2e-35])
+    let tinyRGBA = SXMRenderer.colorize(matrix: tinySpan, palette: .gray, vmin: nil, vmax: nil, invert: false)
+    #expect(Array(tinyRGBA[0..<4]) == [0, 0, 0, 255])
+    #expect(Array(tinyRGBA[4..<8]) == [255, 255, 255, 255])
+
+    let extreme = Matrix(
+        width: 4,
+        height: 1,
+        values: [-Float.greatestFiniteMagnitude, 0.5, Float.greatestFiniteMagnitude, .nan]
+    )
+    let extremeRGBA = SXMRenderer.colorize(
+        matrix: extreme,
+        palette: .gray,
+        vmin: 0,
+        vmax: 1,
+        invert: false,
+        transparentMissingValues: true
+    )
+    #expect(Array(extremeRGBA[0..<4]) == [0, 0, 0, 255])
+    #expect(abs(Int(extremeRGBA[4]) - 128) <= 1)
+    #expect(Array(extremeRGBA[8..<12]) == [255, 255, 255, 255])
+    #expect(Array(extremeRGBA[12..<16]) == [0, 0, 0, 0])
+
+    let cg = try SXMRenderer.renderImage(
+        matrix: matrix,
+        options: RenderOptions(
+            channel: "Z",
+            direction: .fwd,
+            processing: .gwyddionMeanPlane,
+            palette: .duskViolet
+        )
+    )
+    #expect(cg.width == 3 && cg.height == 2)
+}

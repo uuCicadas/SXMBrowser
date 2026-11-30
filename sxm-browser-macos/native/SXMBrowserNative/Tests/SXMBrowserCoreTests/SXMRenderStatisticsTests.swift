@@ -180,3 +180,129 @@ func quickSelectPercentilesMatchSortedLinearInterpolationAcrossEdgeCases() throw
         #expect(stats.p99 == referencePercentile(sorted, 99))
     }
 }
+
+@Test
+func allProcessingModesRespectPreCancellation() {
+    let matrix = Matrix(
+        width: 4,
+        height: 4,
+        values: (0..<16).map { Float($0) * 0.5 }
+    )
+    let cancelled = CancellationCheckpoint {
+        throw CancellationError()
+    }
+
+    for mode in ProcessingMode.allCases where mode != .raw {
+        var didCancel = false
+        do {
+            _ = try SXMRenderer.processedMatrix(matrix, processing: mode, cancellation: cancelled)
+        } catch is CancellationError {
+            didCancel = true
+        } catch {}
+        #expect(didCancel, "Expected pre-cancellation for \(mode.rawValue)")
+    }
+}
+
+@Test
+func realExamplesNumericalComparisonAcrossFlatteningModes() throws {
+    let fm = FileManager.default
+    var cursor = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
+    var examplesDir: URL?
+    while cursor.path != "/" {
+        let candidate = cursor.appendingPathComponent("examples", isDirectory: true)
+        if fm.fileExists(atPath: candidate.appendingPathComponent("Au1110164.sxm").path) {
+            examplesDir = candidate
+            break
+        }
+        let dotGit = cursor.appendingPathComponent(".git", isDirectory: false)
+        var isDir: ObjCBool = false
+        if fm.fileExists(atPath: dotGit.path, isDirectory: &isDir),
+           !isDir.boolValue,
+           let text = try? String(contentsOf: dotGit, encoding: .utf8) {
+            for line in text.split(whereSeparator: \.isNewline) {
+                let trimmed = line.trimmingCharacters(in: .whitespacesAndNewlines)
+                guard trimmed.hasPrefix("gitdir:") else { continue }
+                let rawTarget = trimmed.dropFirst("gitdir:".count).trimmingCharacters(in: .whitespacesAndNewlines)
+                let resolved = rawTarget.hasPrefix("/")
+                    ? URL(fileURLWithPath: rawTarget, isDirectory: true).standardizedFileURL
+                    : cursor.appendingPathComponent(rawTarget, isDirectory: true).standardizedFileURL
+                if let range = resolved.path.range(of: "/.git/worktrees/") {
+                    let mainRoot = URL(fileURLWithPath: String(resolved.path[..<range.lowerBound]), isDirectory: true)
+                    let mainEx = mainRoot.appendingPathComponent("examples", isDirectory: true)
+                    if fm.fileExists(atPath: mainEx.appendingPathComponent("Au1110164.sxm").path) {
+                        examplesDir = mainEx
+                        break
+                    }
+                }
+            }
+        }
+        if examplesDir != nil { break }
+        let parent = cursor.deletingLastPathComponent()
+        if parent.path == cursor.path { break }
+        cursor = parent
+    }
+
+    guard let examplesDir else {
+        print("Skipping realExamplesNumericalComparisonAcrossFlatteningModes: examples/ not present")
+        return
+    }
+
+    let parser = SXMParser()
+    let targets: [(relPath: String, channel: String, expectPartial: Bool)] = [
+        ("Au1110164.sxm", "Z", false),
+        ("Au1110185.sxm", "OC_M1_Freq._Shift", true),
+        ("Au1110185.sxm", "Z", true),
+        ("example-graph/Au1110365.sxm", "Z", true),
+        ("example-graph/Au1110365.sxm", "OC_M1_Freq._Shift", true),
+    ]
+
+    for target in targets {
+        let url = examplesDir.appendingPathComponent(target.relPath)
+        let meta = try parser.loadMetadata(url)
+        let raw = try parser.loadMatrix(meta, key: MatrixKey(channel: target.channel, direction: .fwd))
+        let rawStats = try #require(SXMRenderer.statistics(raw))
+        if target.expectPartial {
+            #expect(rawStats.count < raw.width * raw.height)
+        } else {
+            #expect(rawStats.count == raw.width * raw.height)
+        }
+
+        let gw = SXMRenderer.processedMatrix(raw, processing: .gwyddionMeanPlane)
+        let pl = SXMRenderer.processedMatrix(raw, processing: .planeLinear)
+        let ll = SXMRenderer.processedMatrix(raw, processing: .lineLinear)
+        let lm = SXMRenderer.processedMatrix(raw, processing: .lineMean)
+        let ls = SXMRenderer.processedMatrix(raw, processing: .lineSlope)
+        let ld = SXMRenderer.processedMatrix(raw, processing: .lineDerivative)
+
+        let gwStats = try #require(SXMRenderer.statistics(gw))
+        let plStats = try #require(SXMRenderer.statistics(pl))
+        let llStats = try #require(SXMRenderer.statistics(ll))
+        let lmStats = try #require(SXMRenderer.statistics(lm))
+        let lsStats = try #require(SXMRenderer.statistics(ls))
+        let ldStats = try #require(SXMRenderer.statistics(ld))
+
+        // Preserve finite sample count across every processing mode.
+        for stats in [gwStats, plStats, llStats, lmStats, lsStats, ldStats] {
+            #expect(stats.count == rawStats.count)
+        }
+
+        // Gwyddion mean plane preserves original mean and matches planeLinear's std/range.
+        #expect(abs(gwStats.mean - rawStats.mean) <= max(1e-6, abs(rawStats.mean) * 1e-6))
+        #expect(abs(plStats.mean) <= max(1e-6, rawStats.std * 1e-6))
+        #expect(abs(gwStats.std - plStats.std) <= max(1e-6, plStats.std * 1e-5))
+        #expect(abs((gwStats.max - gwStats.min) - (plStats.max - plStats.min)) <= max(1e-6, plStats.std * 1e-5))
+
+        // Line slope preserves finite mean; line mean & line linear zero finite mean.
+        #expect(abs(lsStats.mean - rawStats.mean) <= max(1e-6, abs(rawStats.mean) * 1e-6))
+        #expect(abs(lmStats.mean) <= max(1e-6, rawStats.std * 1e-6))
+        #expect(abs(llStats.mean) <= max(1e-6, rawStats.std * 1e-6))
+
+        print(
+            "Compare \(target.relPath)[\(target.channel)] n=\(rawStats.count) " +
+            "raw=(mean:\(rawStats.mean), std:\(rawStats.std), span:\(rawStats.max - rawStats.min)) " +
+            "gw=(mean:\(gwStats.mean), std:\(gwStats.std), span:\(gwStats.max - gwStats.min)) " +
+            "pl=(mean:\(plStats.mean), std:\(plStats.std), span:\(plStats.max - plStats.min)) " +
+            "ll=(mean:\(llStats.mean), std:\(llStats.std), span:\(llStats.max - llStats.min))"
+        )
+    }
+}

@@ -29,6 +29,16 @@ public enum ProcessingMode: String, CaseIterable, Codable, Sendable {
     case lineLinear
     case lineDerivative
     case planeLinear
+    case gwyddionMeanPlane
+
+    /// Modes exposed in the Inspector Processing menu. Legacy cases remain
+    /// decodable so persisted settings and existing callers never break.
+    public static let displayCases: [ProcessingMode] = [
+        .raw,
+        .gwyddionMeanPlane,
+        .planeLinear,
+        .lineLinear,
+    ]
 
     public var label: String {
         switch self {
@@ -38,6 +48,7 @@ public enum ProcessingMode: String, CaseIterable, Codable, Sendable {
         case .lineLinear: "Subtract linear fit"
         case .lineDerivative: "Differentiate"
         case .planeLinear: "Plane linear fit"
+        case .gwyddionMeanPlane: "Mean plane (Gwyddion)"
         }
     }
 }
