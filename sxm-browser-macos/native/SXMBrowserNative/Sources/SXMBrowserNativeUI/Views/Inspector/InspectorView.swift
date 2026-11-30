@@ -27,6 +27,7 @@ struct InspectorView: View {
     @State private var isHistogramLogY: Bool
     @State private var isRawHeaderExpanded = false
     @State private var rawHeaderQuery = ""
+    @State private var scaleFieldResetNonce = 0
     @State private var loadedFrequencyShiftBounds: (
         key: FrequencyShiftBoundsKey,
         bounds: FrequencyShiftBounds?
@@ -51,6 +52,14 @@ struct InspectorView: View {
 
     nonisolated internal static func showsCustomScaleBadge(for preset: ScalePreset) -> Bool {
         preset == .manual
+    }
+
+    nonisolated internal static func processingMenuCases(
+        for activeSelection: ProcessingMode
+    ) -> [ProcessingMode] {
+        ProcessingMode.displayCases.contains(activeSelection)
+            ? ProcessingMode.displayCases
+            : ProcessingMode.displayCases + [activeSelection]
     }
 
     private var metadataPresentation: InspectorMetadataPresentation? {
@@ -190,7 +199,10 @@ struct InspectorView: View {
                         model.controlsChanged(resetScale: true)
                     }
                 )) {
-                    ForEach(ProcessingMode.allCases, id: \.self) { mode in
+                    ForEach(
+                        Self.processingMenuCases(for: model.selectedProcessing),
+                        id: \.self
+                    ) { mode in
                         Text(mode.label).tag(mode)
                     }
                 }
@@ -250,6 +262,7 @@ struct InspectorView: View {
                         get: { Self.segmentedRangeSelection(for: model.scalePreset) },
                         set: { preset in
                             if let preset {
+                                scaleFieldResetNonce &+= 1
                                 model.applyScalePreset(preset)
                             }
                         }
@@ -294,34 +307,7 @@ struct InspectorView: View {
         Section {
             if isSingle {
                 VStack(alignment: .leading, spacing: 6) {
-                    HStack(spacing: AppTheme.Spacing.sm) {
-                        Text(
-                            trimmedScaleUnit.isEmpty
-                                ? "Histogram"
-                                : "Histogram (\(trimmedScaleUnit))"
-                        )
-                        .font(AppTheme.Typography.secondary.weight(.semibold))
-                        .foregroundStyle(AppTheme.textPrimary)
-
-                        Spacer(minLength: AppTheme.Spacing.xs)
-
-                        Picker("Bins", selection: $model.histogramBins) {
-                            Text("64 bins").tag(64)
-                            Text("128 bins").tag(128)
-                            Text("256 bins").tag(256)
-                            Text("512 bins").tag(512)
-                            Text("1024 bins").tag(1024)
-                        }
-                        .labelsHidden()
-                        .pickerStyle(.menu)
-                        .fixedSize()
-                        .accessibilityLabel("Histogram bins")
-
-                        Toggle("Log Y", isOn: $isHistogramLogY)
-                            .toggleStyle(.checkbox)
-                            .fixedSize()
-                            .accessibilityLabel("Logarithmic Y axis")
-                    }
+                    histogramHeaderRow
 
                     HistogramView(
                         model: model,
@@ -330,10 +316,11 @@ struct InspectorView: View {
                     )
                     .frame(height: 112)
 
-                    HStack(spacing: AppTheme.Spacing.sm) {
+                    HStack(alignment: .firstTextBaseline, spacing: AppTheme.Spacing.sm) {
                         ScaleField(
                             title: "Min",
                             unit: trimmedScaleUnit,
+                            resetContext: scaleFieldResetContext,
                             value: Binding(
                                 get: { model.scaleMin },
                                 set: { newMin in
@@ -346,10 +333,12 @@ struct InspectorView: View {
                                 }
                             )
                         )
+                        .frame(maxWidth: .infinity)
 
                         ScaleField(
                             title: "Max",
                             unit: trimmedScaleUnit,
+                            resetContext: scaleFieldResetContext,
                             value: Binding(
                                 get: { model.scaleMax },
                                 set: { newMax in
@@ -362,6 +351,7 @@ struct InspectorView: View {
                                 }
                             )
                         )
+                        .frame(maxWidth: .infinity)
                     }
 
                     if let stats = model.selectedStats {
@@ -369,12 +359,13 @@ struct InspectorView: View {
                     }
 
                     ViewThatFits(in: .horizontal) {
-                        HStack(spacing: AppTheme.Spacing.sm) {
+                        HStack(spacing: 0) {
                             autoScaleButton
 
                             if let stats = model.selectedStats {
                                 Spacer(minLength: AppTheme.Spacing.xs)
                                 StatLabel("n", "\(stats.count)")
+                                    .fixedSize()
                             }
 
                             Spacer(minLength: AppTheme.Spacing.xs)
@@ -382,10 +373,16 @@ struct InspectorView: View {
                             exportPNGButton
                         }
 
-                        HStack(spacing: AppTheme.Spacing.sm) {
+                        HStack(spacing: 0) {
                             autoScaleButton
                             Spacer(minLength: AppTheme.Spacing.xs)
                             exportPNGButton
+                        }
+
+                        HStack(spacing: 0) {
+                            autoScaleButton
+                            Spacer(minLength: AppTheme.Spacing.xs)
+                            compactExportPNGButton
                         }
                     }
                 }
@@ -454,11 +451,93 @@ struct InspectorView: View {
         .help("Show live physical (x, y, z) coordinates below the image in Single view")
     }
 
+    private var histogramHeaderTitleText: String {
+        trimmedScaleUnit.isEmpty ? "Histogram" : "Histogram (\(trimmedScaleUnit))"
+    }
+
+    private var histogramHeaderRow: some View {
+        ViewThatFits(in: .horizontal) {
+            HStack(spacing: 0) {
+                Text(histogramHeaderTitleText)
+                    .font(AppTheme.Typography.secondary.weight(.semibold))
+                    .foregroundStyle(AppTheme.textPrimary)
+                    .lineLimit(1)
+                    .fixedSize()
+
+                Spacer(minLength: AppTheme.Spacing.xs)
+
+                HStack(spacing: 6) {
+                    histogramBinsPicker
+                    histogramLogYToggle
+                }
+            }
+
+            VStack(alignment: .leading, spacing: AppTheme.Spacing.xs) {
+                HStack(spacing: 0) {
+                    Text(histogramHeaderTitleText)
+                        .font(AppTheme.Typography.secondary.weight(.semibold))
+                        .foregroundStyle(AppTheme.textPrimary)
+                        .lineLimit(1)
+                        .truncationMode(.tail)
+
+                    Spacer(minLength: AppTheme.Spacing.xs)
+
+                    histogramLogYToggle
+                }
+
+                HStack(spacing: 0) {
+                    Text("Bins")
+                        .font(AppTheme.Typography.meta)
+                        .foregroundStyle(AppTheme.textSecondary)
+                        .lineLimit(1)
+                        .fixedSize()
+
+                    Spacer(minLength: AppTheme.Spacing.xs)
+
+                    histogramBinsPicker
+                }
+            }
+        }
+    }
+
+    private var histogramBinsPicker: some View {
+        Picker("Bins", selection: $model.histogramBins) {
+            Text("64 bins").tag(64)
+            Text("128 bins").tag(128)
+            Text("256 bins").tag(256)
+            Text("512 bins").tag(512)
+            Text("1024 bins").tag(1024)
+        }
+        .labelsHidden()
+        .pickerStyle(.menu)
+        .fixedSize()
+        .accessibilityLabel("Histogram bins")
+    }
+
+    private var histogramLogYToggle: some View {
+        Toggle("Log Y", isOn: $isHistogramLogY)
+            .toggleStyle(.checkbox)
+            .fixedSize()
+            .accessibilityLabel("Logarithmic Y axis")
+    }
+
+    private var scaleFieldResetContext: ScaleFieldResetContext {
+        ScaleFieldResetContext(
+            fileID: model.selectedFile?.id,
+            channel: model.selectedChannel,
+            direction: model.selectedDirection,
+            processing: model.selectedProcessing,
+            externalResetNonce: scaleFieldResetNonce
+        )
+    }
+
     private var autoScaleButton: some View {
         Button("Auto Scale") {
+            scaleFieldResetNonce &+= 1
             model.applyScalePreset(.percentile)
         }
         .buttonStyle(.bordered)
+        .fixedSize()
         .disabled(model.selectedStats == nil)
     }
 
@@ -469,8 +548,22 @@ struct InspectorView: View {
             Label("Export PNG…", systemImage: "square.and.arrow.up")
         }
         .buttonStyle(.bordered)
+        .fixedSize()
         .disabled(model.selectedImage == nil)
         .help("Export pure sRGB PNG without overlays (⌘⇧E)")
+    }
+
+    private var compactExportPNGButton: some View {
+        Button {
+            model.exportPNG()
+        } label: {
+            Label("Export…", systemImage: "square.and.arrow.up")
+        }
+        .buttonStyle(.bordered)
+        .fixedSize()
+        .disabled(model.selectedImage == nil)
+        .help("Export pure sRGB PNG without overlays (⌘⇧E)")
+        .accessibilityLabel("Export PNG…")
     }
 
     // MARK: - Info Tab (v2.6.1 Δf Preservation + WCAG Status Capsules)
@@ -1029,31 +1122,96 @@ struct StatsGrid: View {
     }
 }
 
+internal struct ScaleFieldResetContext: Equatable, Sendable {
+    var fileID: SXMMetadata.ID? = nil
+    var channel: String = ""
+    var direction: ScanDirection = .fwd
+    var processing: ProcessingMode = .planeLinear
+    var externalResetNonce: Int = 0
+}
+
+internal struct ScaleFieldDraftState: Equatable, Sendable {
+    var draftText: String
+    var syncedDisplayText: String
+
+    init(initialValue: Double?) {
+        let formatted = initialValue.map(ScaleField.formattedValue) ?? ""
+        self.draftText = formatted
+        self.syncedDisplayText = formatted
+    }
+
+    var isDirty: Bool {
+        draftText != syncedDisplayText
+    }
+
+    mutating func syncFromExternalValue(_ newValue: Double?, isFocused: Bool) {
+        guard !isFocused || !isDirty else { return }
+        resetForContextChange(to: newValue)
+    }
+
+    mutating func resetForContextChange(to newValue: Double?) {
+        syncDisplayedValue(newValue.map(ScaleField.formattedValue) ?? "")
+    }
+
+    mutating func syncDisplayedValue(_ formatted: String) {
+        draftText = formatted
+        syncedDisplayText = formatted
+    }
+
+    /// Commits only when the user actually edited `draftText` away from `syncedDisplayText`.
+    /// Unedited focus/blur leaves the model value and preset untouched.
+    mutating func commitIfEdited(currentValue: Double?) -> Double? {
+        guard isDirty else {
+            return nil
+        }
+        if let parsed = ScaleField.parseDraft(draftText) {
+            syncDisplayedValue(ScaleField.formattedValue(parsed))
+            return parsed
+        }
+        resetForContextChange(to: currentValue)
+        return nil
+    }
+}
+
 struct ScaleField: View {
     let title: String
     let unit: String
+    let resetContext: ScaleFieldResetContext
     @Binding var value: Double?
-    @State private var draftText = ""
+    @State private var draftState: ScaleFieldDraftState
     @FocusState private var isFocused: Bool
 
-    init(title: String, unit: String = "", value: Binding<Double?>) {
+    init(
+        title: String,
+        unit: String = "",
+        resetContext: ScaleFieldResetContext = ScaleFieldResetContext(),
+        value: Binding<Double?>
+    ) {
         self.title = title
         self.unit = unit.trimmingCharacters(in: .whitespacesAndNewlines)
+        self.resetContext = resetContext
         self._value = value
+        self._draftState = State(
+            initialValue: ScaleFieldDraftState(initialValue: value.wrappedValue)
+        )
     }
 
     var body: some View {
-        HStack(spacing: AppTheme.Spacing.xs) {
+        HStack(alignment: .firstTextBaseline, spacing: AppTheme.Spacing.xs) {
             Text(title)
                 .font(AppTheme.Typography.meta)
                 .foregroundStyle(AppTheme.textSecondary)
+                .lineLimit(1)
                 .fixedSize()
 
-            TextField("", text: $draftText)
+            TextField("", text: $draftState.draftText)
+                .labelsHidden()
                 .focused($isFocused)
                 .textFieldStyle(.roundedBorder)
                 .font(AppTheme.Typography.plotAxis)
+                .lineLimit(1)
                 .multilineTextAlignment(.trailing)
+                .frame(minWidth: 44, maxWidth: .infinity)
                 .accessibilityLabel(unit.isEmpty ? title : "\(title), \(unit)")
                 .onSubmit {
                     commitDraft()
@@ -1063,16 +1221,23 @@ struct ScaleField: View {
                 Text(unit)
                     .font(AppTheme.Typography.meta)
                     .foregroundStyle(AppTheme.textSecondary)
+                    .lineLimit(1)
                     .fixedSize()
                     .accessibilityHidden(true)
             }
         }
+        .frame(maxWidth: .infinity)
         .onAppear {
-            draftText = value.map(Self.formattedValue) ?? ""
+            draftState.syncFromExternalValue(value, isFocused: false)
+        }
+        .onChange(of: resetContext) { _, _ in
+            draftState.resetForContextChange(to: value)
+            if isFocused {
+                isFocused = false
+            }
         }
         .onChange(of: value) { _, newValue in
-            guard !isFocused else { return }
-            draftText = newValue.map(Self.formattedValue) ?? ""
+            draftState.syncFromExternalValue(newValue, isFocused: isFocused)
         }
         .onChange(of: isFocused) { _, focused in
             if !focused {
@@ -1096,17 +1261,11 @@ struct ScaleField: View {
     }
 
     private func commitDraft() {
-        if let parsed = Self.parseDraft(draftText) {
-            value = parsed
-            draftText = (value ?? parsed).formattedOrDefault(Self.formattedValue)
-        } else {
-            draftText = value.map(Self.formattedValue) ?? ""
+        guard let parsed = draftState.commitIfEdited(currentValue: value) else {
+            return
         }
-    }
-}
-
-private extension Double {
-    func formattedOrDefault(_ formatter: (Double) -> String) -> String {
-        formatter(self)
+        value = parsed
+        let reconciled = value.map(Self.formattedValue) ?? ""
+        draftState.syncDisplayedValue(reconciled)
     }
 }

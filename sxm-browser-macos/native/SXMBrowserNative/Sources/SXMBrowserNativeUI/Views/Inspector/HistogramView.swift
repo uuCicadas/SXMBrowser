@@ -23,7 +23,7 @@ struct HistogramView: View {
         case maximum
     }
 
-    private let inset = EdgeInsets(top: 10, leading: 38, bottom: 28, trailing: 10)
+    private let inset = EdgeInsets(top: 10, leading: 40, bottom: 28, trailing: 10)
     private let railGap: CGFloat = 3
     private let railHeight: CGFloat = 6
 
@@ -203,7 +203,7 @@ struct HistogramView: View {
         let yTicks = Self.yAxisTicks(maxCount: maxCount, isLogY: isLogY)
         let xTicks = Self.xAxisTicks(min: fullMin, max: fullMax)
 
-        drawGridAndFrame(
+        drawGrid(
             context: &context,
             plot: plot,
             yTicks: yTicks,
@@ -212,18 +212,30 @@ struct HistogramView: View {
             fullMax: fullMax
         )
 
-        drawHistogramBars(
-            context: &context,
-            plot: plot,
-            stats: stats,
-            maxCount: maxCount,
-            scaleLower: lower,
-            scaleUpper: upper
+        context.drawLayer { clipped in
+            clipped.clip(to: Path(plot))
+            drawHistogramBars(
+                context: &clipped,
+                plot: plot,
+                stats: stats,
+                maxCount: maxCount,
+                scaleLower: lower,
+                scaleUpper: upper
+            )
+
+            let xLo = xForValue(clampedLo, plot: plot, min: fullMin, max: fullMax)
+            let xHi = xForValue(clampedHi, plot: plot, min: fullMin, max: fullMax)
+            drawClipOverlays(context: &clipped, plot: plot, xLo: xLo, xHi: xHi)
+        }
+
+        context.stroke(
+            Path(plot),
+            with: .color(plotColor(AppTheme.NS.plotBorder)),
+            lineWidth: 1
         )
 
         let xLo = xForValue(clampedLo, plot: plot, min: fullMin, max: fullMax)
         let xHi = xForValue(clampedHi, plot: plot, min: fullMin, max: fullMax)
-        drawClipOverlays(context: &context, plot: plot, xLo: xLo, xHi: xHi)
 
         let railRect = paletteRailRect(plot: plot)
         drawPaletteRail(
@@ -280,7 +292,7 @@ struct HistogramView: View {
         return false
     }
 
-    private func drawGridAndFrame(
+    private func drawGrid(
         context: inout GraphicsContext,
         plot: CGRect,
         yTicks: [(fraction: Double, label: String)],
@@ -289,7 +301,6 @@ struct HistogramView: View {
         fullMax: Double
     ) {
         let gridColor = plotColor(AppTheme.NS.plotMajorGrid)
-        let borderColor = plotColor(AppTheme.NS.plotBorder)
 
         for tick in yTicks where tick.fraction > 0 && tick.fraction < 1 {
             let y = plot.maxY - CGFloat(tick.fraction) * plot.height
@@ -308,8 +319,6 @@ struct HistogramView: View {
                 context.stroke(line, with: .color(gridColor), lineWidth: 1)
             }
         }
-
-        context.stroke(Path(plot), with: .color(borderColor), lineWidth: 1)
     }
 
     private func drawHistogramBars(
@@ -473,9 +482,9 @@ struct HistogramView: View {
 
             let topY = plot.minY + maxSize.height * 0.5
             let bottomY = plot.maxY - minSize.height * 0.5
-            context.draw(maxResolved, at: CGPoint(x: plot.minX - 5, y: topY), anchor: .trailing)
+            context.draw(maxResolved, at: CGPoint(x: plot.minX - 7, y: topY), anchor: .trailing)
             if abs(bottomY - topY) >= maxSize.height + 2 {
-                context.draw(minResolved, at: CGPoint(x: plot.minX - 5, y: bottomY), anchor: .trailing)
+                context.draw(minResolved, at: CGPoint(x: plot.minX - 7, y: bottomY), anchor: .trailing)
             }
 
             var occupiedRanges: [ClosedRange<CGFloat>] = [
@@ -493,7 +502,7 @@ struct HistogramView: View {
                     continue
                 }
                 occupiedRanges.append(candidateRange)
-                context.draw(resolved, at: CGPoint(x: plot.minX - 5, y: y), anchor: .trailing)
+                context.draw(resolved, at: CGPoint(x: plot.minX - 7, y: y), anchor: .trailing)
             }
         }
 
