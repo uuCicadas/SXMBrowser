@@ -204,7 +204,7 @@ struct MeasurementMarker: View {
     }
 }
 
-struct SpectroscopyPlotCard: View {
+struct SpectroscopyPlotCard: View, Equatable {
     let model: AppModel
     let presentation: PresentedSpectroscopyGroup
 
@@ -224,6 +224,7 @@ struct SpectroscopyPlotCard: View {
                 showsHoverCrosshair: false,
                 curveErrors: context.curveErrors
             )
+            .equatable()
             .id(
                 "\(presentation.renderID)|"
                     + "\(context.xColumn)|"
@@ -271,9 +272,39 @@ struct SpectroscopyPlotCard: View {
             await model.ensureCurvesLoaded(for: group)
         }
     }
+
+    nonisolated static func == (lhs: Self, rhs: Self) -> Bool {
+        lhs.model === rhs.model
+            && lhs.presentation.renderID == rhs.presentation.renderID
+            && lhs.presentation.group.title == rhs.presentation.group.title
+            && lhs.presentation.group.availableColumns == rhs.presentation.group.availableColumns
+            && lhs.presentation.visibleSpectra.elementsEqual(rhs.presentation.visibleSpectra) {
+                $0.id == $1.id
+                    && $0.modifiedTime == $1.modifiedTime
+                    && $0.curve.id == $1.curve.id
+                    && $0.curve.isDataLoaded == $1.curve.isDataLoaded
+            }
+    }
 }
 
-struct SpectroscopyPlotView: View {
+private struct PlotSeriesEntry {
+    let spectrum: SpectroscopyFile
+    let x: [Double]
+    let y: [Double]
+}
+
+private struct PlotRanges: Equatable {
+    let xMin: Double
+    let xMax: Double
+    let yMin: Double
+    let yMax: Double
+
+    var tuple: (xMin: Double, xMax: Double, yMin: Double, yMax: Double) {
+        (xMin, xMax, yMin, yMax)
+    }
+}
+
+struct SpectroscopyPlotView: View, Equatable {
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.colorSchemeContrast)
     private var colorSchemeContrast
@@ -302,14 +333,28 @@ struct SpectroscopyPlotView: View {
     var showsHoverCrosshair = true
     var curveErrors: [SpectroscopyFile.ID: String] = [:]
 
-    @State private var hoverLocation: CGPoint?
-
     private let inset = EdgeInsets(
         top: AppTheme.Spacing.lg,
         leading: 70,
         bottom: 42,
         trailing: 14
     )
+
+    nonisolated static func == (lhs: Self, rhs: Self) -> Bool {
+        lhs.group.renderID == rhs.group.renderID
+            && lhs.xColumn == rhs.xColumn
+            && lhs.yColumn == rhs.yColumn
+            && lhs.focusedSpectrumID == rhs.focusedSpectrumID
+            && lhs.liveResizing == rhs.liveResizing
+            && lhs.showsHoverCrosshair == rhs.showsHoverCrosshair
+            && lhs.curveErrors == rhs.curveErrors
+            && lhs.spectra.elementsEqual(rhs.spectra) {
+                $0.id == $1.id
+                    && $0.modifiedTime == $1.modifiedTime
+                    && $0.curve.id == $1.curve.id
+                    && $0.curve.isDataLoaded == $1.curve.isDataLoaded
+            }
+    }
 
     internal static func resolveLoadStatus(
         spectra: [SpectroscopyFile],
@@ -341,38 +386,60 @@ struct SpectroscopyPlotView: View {
         Self.resolveLoadStatus(spectra: spectra, curveErrors: curveErrors)
     }
 
+    private func resolvedSeriesEntries() -> [PlotSeriesEntry] {
+        guard let indices = group.resolvedColumnIndices(xColumn: xColumn, yColumn: yColumn) else {
+            return []
+        }
+        var entries: [PlotSeriesEntry] = []
+        entries.reserveCapacity(spectra.count)
+        for spectrum in spectra where spectrum.curve.isDataLoaded {
+            if let series = group.columnSeries(
+                for: spectrum,
+                xIndex: indices.xIndex,
+                yIndex: indices.yIndex
+            ) {
+                entries.append(PlotSeriesEntry(spectrum: spectrum, x: series.x, y: series.y))
+            }
+        }
+        return entries
+    }
+
     var body: some View {
+        let seriesEntries = resolvedSeriesEntries()
+        let ranges = Self.dataRanges(forSeries: seriesEntries)
+
         ZStack {
-            Canvas { context, size in
-                drawPlot(context: &context, size: size)
+            SpectroscopyPlotCurvesCanvas(
+                groupRenderID: group.renderID,
+                spectra: spectra,
+                seriesEntries: seriesEntries,
+                ranges: ranges,
+                xColumn: xColumn,
+                yColumn: yColumn,
+                focusedSpectrumID: focusedSpectrumID,
+                liveResizing: liveResizing,
+                inset: inset,
+                colorScheme: colorScheme,
+                colorSchemeContrast: colorSchemeContrast
+            )
+            .equatable()
+
+            if showsHoverCrosshair && !liveResizing {
+                SpectroscopyPlotCrosshairOverlay(
+                    seriesEntries: seriesEntries,
+                    ranges: ranges,
+                    xColumn: xColumn,
+                    yColumn: yColumn,
+                    focusedSpectrumID: focusedSpectrumID,
+                    inset: inset,
+                    colorScheme: colorScheme,
+                    colorSchemeContrast: colorSchemeContrast
+                )
             }
-            .onContinuousHover(coordinateSpace: .local) { phase in
-                guard showsHoverCrosshair, !liveResizing else {
-                    if hoverLocation != nil {
-                        hoverLocation = nil
-                    }
-                    return
-                }
-                switch phase {
-                case .active(let location):
-                    hoverLocation = location
-                case .ended:
-                    hoverLocation = nil
-                }
-            }
+
             statusOverlay
         }
         .background(AppTheme.plotCanvasBackground)
-        .onChange(of: liveResizing) { _, resizing in
-            if resizing {
-                hoverLocation = nil
-            }
-        }
-        .onChange(of: showsHoverCrosshair) { _, enabled in
-            if !enabled {
-                hoverLocation = nil
-            }
-        }
         .accessibilityElement(children: .ignore)
         .accessibilityLabel(
             "\(group.title) spectroscopy plot"
@@ -494,6 +561,342 @@ struct SpectroscopyPlotView: View {
         .allowsHitTesting(false)
     }
 
+    nonisolated internal static func nearestSample(
+        at hoverPoint: CGPoint,
+        plot: CGRect,
+        ranges: (xMin: Double, xMax: Double, yMin: Double, yMax: Double),
+        group: SpectroscopyGroup,
+        spectra: [SpectroscopyFile],
+        focusedSpectrumID: SpectroscopyFile.ID?,
+        xColumn: String,
+        yColumn: String
+    ) -> HoveredSample? {
+        guard let indices = group.resolvedColumnIndices(xColumn: xColumn, yColumn: yColumn) else {
+            return nil
+        }
+        var entries: [PlotSeriesEntry] = []
+        entries.reserveCapacity(spectra.count)
+        for spectrum in spectra {
+            if let series = group.columnSeries(
+                for: spectrum,
+                xIndex: indices.xIndex,
+                yIndex: indices.yIndex
+            ) {
+                entries.append(PlotSeriesEntry(spectrum: spectrum, x: series.x, y: series.y))
+            }
+        }
+        return nearestSample(
+            at: hoverPoint,
+            plot: plot,
+            ranges: ranges,
+            seriesEntries: entries,
+            focusedSpectrumID: focusedSpectrumID
+        )
+    }
+
+    nonisolated fileprivate static func nearestSample(
+        at hoverPoint: CGPoint,
+        plot: CGRect,
+        ranges: (xMin: Double, xMax: Double, yMin: Double, yMax: Double),
+        seriesEntries: [PlotSeriesEntry],
+        focusedSpectrumID: SpectroscopyFile.ID?
+    ) -> HoveredSample? {
+        guard plot.width > 0, plot.height > 0 else { return nil }
+        let xSpan = max(1e-30, ranges.xMax - ranges.xMin)
+        let ySpan = max(1e-30, ranges.yMax - ranges.yMin)
+
+        let candidates: [PlotSeriesEntry]
+        if let focusedSpectrumID,
+           let focused = seriesEntries.first(where: { $0.spectrum.id == focusedSpectrumID }),
+           focused.spectrum.curve.isDataLoaded {
+            candidates = [focused]
+        } else {
+            candidates = seriesEntries
+        }
+
+        var best: HoveredSample?
+        var bestDistanceSquared = Double.infinity
+
+        for entry in candidates {
+            let spectrum = entry.spectrum
+            let count = min(entry.x.count, entry.y.count)
+            let style = spectrumVisualStyle(for: spectrum)
+
+            for index in 0..<count {
+                let xValue = entry.x[index]
+                let yValue = entry.y[index]
+                guard xValue.isFinite, yValue.isFinite else { continue }
+                let px = plot.minX
+                    + CGFloat((xValue - ranges.xMin) / xSpan) * plot.width
+                let py = plot.maxY
+                    - CGFloat((yValue - ranges.yMin) / ySpan) * plot.height
+                let dx = Double(px - hoverPoint.x)
+                let dy = Double(py - hoverPoint.y)
+                let distSq = dx * dx + dy * dy
+                if distSq < bestDistanceSquared {
+                    bestDistanceSquared = distSq
+                    best = HoveredSample(
+                        spectrumID: spectrum.id,
+                        spectrumFilename: spectrum.filename,
+                        style: style,
+                        xValue: xValue,
+                        yValue: yValue,
+                        plotPoint: CGPoint(x: px, y: py)
+                    )
+                }
+            }
+        }
+        return best
+    }
+
+    nonisolated internal static func extractedPhysicalUnit(from columnName: String) -> String {
+        var working = columnName.trimmingCharacters(in: .whitespacesAndNewlines)
+        while working.hasSuffix(")"), let openIndex = working.lastIndex(of: "(") {
+            let closeIndex = working.index(before: working.endIndex)
+            let inner = String(working[working.index(after: openIndex)..<closeIndex])
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            if !inner.isEmpty,
+               inner.allSatisfy(\.isNumber) {
+                // Strip deduplication suffix like "(2)" and inspect the preceding unit group.
+                working = String(working[..<openIndex])
+                    .trimmingCharacters(in: .whitespacesAndNewlines)
+                continue
+            }
+            return inner
+        }
+        return ""
+    }
+
+    nonisolated internal static func formattedCoordinateValue(
+        _ value: Double,
+        columnName: String
+    ) -> String {
+        guard value.isFinite else { return "—" }
+        let unit = extractedPhysicalUnit(from: columnName)
+        return SingleViewerColorbarModel.formatPhysicalValue(
+            value,
+            unit: unit,
+            maxFractionDigits: 2
+        )
+    }
+
+    internal static func curvePath(
+        series: (x: [Double], y: [Double]),
+        plot: CGRect,
+        ranges: (xMin: Double, xMax: Double, yMin: Double, yMax: Double),
+        liveResizing: Bool = false
+    ) -> Path {
+        let count = min(series.x.count, series.y.count)
+        let xSpan = max(1e-30, ranges.xMax - ranges.xMin)
+        let ySpan = max(1e-30, ranges.yMax - ranges.yMin)
+        var path = Path()
+        var didMove = false
+        func addPoint(_ xValue: Double, _ yValue: Double) {
+            guard xValue.isFinite, yValue.isFinite else {
+                didMove = false
+                return
+            }
+            let x = plot.minX
+                + CGFloat((xValue - ranges.xMin) / xSpan) * plot.width
+            let y = plot.maxY
+                - CGFloat((yValue - ranges.yMin) / ySpan) * plot.height
+            let point = CGPoint(x: x, y: y)
+            if didMove {
+                path.addLine(to: point)
+            } else {
+                path.move(to: point)
+                didMove = true
+            }
+        }
+
+        let targetPoints = liveResizing
+            ? max(2, Int(plot.width / 2))
+            : max(128, Int(ceil(plot.width * 1.5)))
+        guard count > targetPoints * 2 else {
+            for index in 0..<count {
+                addPoint(series.x[index], series.y[index])
+            }
+            return path
+        }
+
+        // Min/max decimation preserves peaks while cutting stroke work,
+        // both during live resize and on large settled curves.
+        let bucketCount = max(1, targetPoints)
+        let bucketSize = max(1, count / bucketCount)
+        var index = 0
+        while index < count {
+            let end = min(index + bucketSize, count)
+            var lowest = Double.infinity
+            var highest = -Double.infinity
+            var lowestX = 0.0
+            var highestX = 0.0
+            var lowestIndex = -1
+            var highestIndex = -1
+            for sample in index..<end {
+                let x = series.x[sample]
+                let y = series.y[sample]
+                guard x.isFinite, y.isFinite else { continue }
+                if y < lowest {
+                    lowest = y
+                    lowestX = x
+                    lowestIndex = sample
+                }
+                if y > highest {
+                    highest = y
+                    highestX = x
+                    highestIndex = sample
+                }
+            }
+            if lowest.isFinite {
+                if lowestIndex < highestIndex {
+                    addPoint(lowestX, lowest)
+                    addPoint(highestX, highest)
+                } else if highestIndex < lowestIndex {
+                    addPoint(highestX, highest)
+                    addPoint(lowestX, lowest)
+                } else {
+                    addPoint(lowestX, lowest)
+                }
+            } else {
+                didMove = false
+            }
+            index = end
+        }
+        return path
+    }
+
+    private var plotAccessibilityValue: String {
+        let curveText = spectra.count == 1
+            ? "1 visible curve"
+            : "\(spectra.count) visible curves"
+        let focusedText: String
+        if let focusedSpectrum = spectra.first(where: {
+            $0.id == focusedSpectrumID
+        }) {
+            focusedText = ", focused \(focusedSpectrum.filename)"
+        } else {
+            focusedText = ""
+        }
+        let curveDetails = spectra.prefix(18).map {
+            "\($0.filename), "
+                + spectrumStyleDescription(for: $0)
+        }.joined(separator: "; ")
+        var statusSuffix = ""
+        switch loadStatus {
+        case .ready:
+            break
+        case .loading(let pendingCount, _):
+            statusSuffix = ", loading \(pendingCount) curve\(pendingCount == 1 ? "" : "s")"
+        case .failed(let messages, _):
+            statusSuffix = ", load error: \(messages.joined(separator: "; "))"
+        }
+        return "X axis \(xColumn), Y axis \(yColumn), "
+            + curveText
+            + ". Curves: \(curveDetails)"
+            + focusedText
+            + statusSuffix
+    }
+
+    internal static func dataRanges(
+        for spectra: [SpectroscopyFile],
+        in group: SpectroscopyGroup,
+        xColumn: String,
+        yColumn: String
+    ) -> (xMin: Double, xMax: Double, yMin: Double, yMax: Double) {
+        guard let indices = group.resolvedColumnIndices(xColumn: xColumn, yColumn: yColumn) else {
+            return dataRanges(forSeries: []).tuple
+        }
+        var entries: [PlotSeriesEntry] = []
+        entries.reserveCapacity(spectra.count)
+        for spectrum in spectra {
+            if let series = group.columnSeries(
+                for: spectrum,
+                xIndex: indices.xIndex,
+                yIndex: indices.yIndex
+            ) {
+                entries.append(PlotSeriesEntry(spectrum: spectrum, x: series.x, y: series.y))
+            }
+        }
+        return dataRanges(forSeries: entries).tuple
+    }
+
+    fileprivate static func dataRanges(forSeries seriesList: [PlotSeriesEntry]) -> PlotRanges {
+        var xMin = Double.infinity
+        var xMax = -Double.infinity
+        var yMin = Double.infinity
+        var yMax = -Double.infinity
+        var hasX = false
+        var hasY = false
+        for entry in seriesList {
+            let count = min(entry.x.count, entry.y.count)
+            for index in 0..<count {
+                let x = entry.x[index]
+                let y = entry.y[index]
+                if x.isFinite {
+                    xMin = Swift.min(xMin, x)
+                    xMax = Swift.max(xMax, x)
+                    hasX = true
+                }
+                if y.isFinite {
+                    yMin = Swift.min(yMin, y)
+                    yMax = Swift.max(yMax, y)
+                    hasY = true
+                }
+            }
+        }
+        let resolvedXMin = hasX ? xMin : 0
+        var resolvedXMax = hasX ? xMax : 1
+        var resolvedYMin = hasY ? yMin : 0
+        var resolvedYMax = hasY ? yMax : 1
+        if resolvedXMax <= resolvedXMin {
+            resolvedXMax = resolvedXMin + 1
+        }
+        if resolvedYMax <= resolvedYMin {
+            resolvedYMax = resolvedYMin + 1
+        }
+        let yPad = (resolvedYMax - resolvedYMin) * 0.06
+        resolvedYMin -= yPad
+        resolvedYMax += yPad
+        return PlotRanges(xMin: resolvedXMin, xMax: resolvedXMax, yMin: resolvedYMin, yMax: resolvedYMax)
+    }
+}
+
+private struct SpectroscopyPlotCurvesCanvas: View, Equatable {
+    let groupRenderID: String
+    let spectra: [SpectroscopyFile]
+    let seriesEntries: [PlotSeriesEntry]
+    let ranges: PlotRanges
+    let xColumn: String
+    let yColumn: String
+    let focusedSpectrumID: SpectroscopyFile.ID?
+    let liveResizing: Bool
+    let inset: EdgeInsets
+    let colorScheme: ColorScheme
+    let colorSchemeContrast: ColorSchemeContrast
+
+    nonisolated static func == (lhs: Self, rhs: Self) -> Bool {
+        lhs.groupRenderID == rhs.groupRenderID
+            && lhs.xColumn == rhs.xColumn
+            && lhs.yColumn == rhs.yColumn
+            && lhs.focusedSpectrumID == rhs.focusedSpectrumID
+            && lhs.liveResizing == rhs.liveResizing
+            && lhs.ranges == rhs.ranges
+            && lhs.colorScheme == rhs.colorScheme
+            && lhs.colorSchemeContrast == rhs.colorSchemeContrast
+            && lhs.spectra.elementsEqual(rhs.spectra) {
+                $0.id == $1.id
+                    && $0.modifiedTime == $1.modifiedTime
+                    && $0.curve.id == $1.curve.id
+                    && $0.curve.isDataLoaded == $1.curve.isDataLoaded
+            }
+    }
+
+    var body: some View {
+        Canvas { context, size in
+            drawPlot(context: &context, size: size)
+        }
+    }
+
     private func resolvedThemeColor(_ dynamicColor: NSColor) -> Color {
         AppTheme.resolvedColor(
             dynamicColor,
@@ -515,31 +918,10 @@ struct SpectroscopyPlotView: View {
             with: .color(resolvedThemeColor(AppTheme.NS.plotCanvasBackground))
         )
 
-        let ranges = dataRanges()
-        drawGridAndTicks(context: &context, plot: plot, ranges: ranges)
+        let tupleRanges = ranges.tuple
+        drawGridAndTicks(context: &context, plot: plot, ranges: tupleRanges)
         drawFrame(context: &context, plot: plot)
-        drawCurves(context: &context, plot: plot, ranges: ranges)
-
-        if showsHoverCrosshair,
-           !liveResizing,
-           let hoverLocation,
-           plot.contains(hoverLocation),
-           let hovered = Self.nearestSample(
-               at: hoverLocation,
-               plot: plot,
-               ranges: ranges,
-               group: group,
-               spectra: spectra,
-               focusedSpectrumID: focusedSpectrumID,
-               xColumn: xColumn,
-               yColumn: yColumn
-           ) {
-            drawHoverCrosshair(
-                hovered,
-                context: &context,
-                plot: plot
-            )
-        }
+        drawCurves(context: &context, plot: plot, ranges: tupleRanges)
 
         let axisColor = resolvedThemeColor(AppTheme.NS.plotAxisText)
         context.draw(
@@ -668,19 +1050,22 @@ struct SpectroscopyPlotView: View {
         plot: CGRect,
         ranges: (xMin: Double, xMax: Double, yMin: Double, yMax: Double)
     ) {
-        for spectrum in spectra where spectrum.id != focusedSpectrumID {
+        var focusedEntry: PlotSeriesEntry?
+        for entry in seriesEntries {
+            if entry.spectrum.id == focusedSpectrumID {
+                focusedEntry = entry
+                continue
+            }
             drawCurve(
-                spectrum,
+                entry,
                 context: &context,
                 plot: plot,
                 ranges: ranges
             )
         }
-        if let focused = spectra.first(where: {
-            $0.id == focusedSpectrumID
-        }) {
+        if let focusedEntry {
             drawCurve(
-                focused,
+                focusedEntry,
                 context: &context,
                 plot: plot,
                 ranges: ranges
@@ -689,30 +1074,21 @@ struct SpectroscopyPlotView: View {
     }
 
     private func drawCurve(
-        _ spectrum: SpectroscopyFile,
+        _ entry: PlotSeriesEntry,
         context: inout GraphicsContext,
         plot: CGRect,
         ranges: (xMin: Double, xMax: Double, yMin: Double, yMax: Double)
     ) {
-        guard let series = group.columnSeries(
-            for: spectrum,
-            xColumn: xColumn,
-            yColumn: yColumn
-        ) else {
-            return
-        }
-        let path = curvePath(
-            series: series,
+        let spectrum = entry.spectrum
+        let path = SpectroscopyPlotView.curvePath(
+            series: (x: entry.x, y: entry.y),
             plot: plot,
-            ranges: ranges
+            ranges: ranges,
+            liveResizing: liveResizing
         )
-        let visualStyle = spectrumVisualStyle(
-            for: spectrum
-        )
+        let visualStyle = spectrumVisualStyle(for: spectrum)
         let strokeColor = spectrumColor(visualStyle, for: colorScheme)
         let isFocused = spectrum.id == focusedSpectrumID
-        // While the drawer is being dragged the plot is redrawn every frame;
-        // one decimated stroke per curve keeps the drag at full frame rate.
         if liveResizing {
             context.stroke(
                 path,
@@ -765,9 +1141,61 @@ struct SpectroscopyPlotView: View {
             )
         )
     }
+}
+
+private struct SpectroscopyPlotCrosshairOverlay: View {
+    let seriesEntries: [PlotSeriesEntry]
+    let ranges: PlotRanges
+    let xColumn: String
+    let yColumn: String
+    let focusedSpectrumID: SpectroscopyFile.ID?
+    let inset: EdgeInsets
+    let colorScheme: ColorScheme
+    let colorSchemeContrast: ColorSchemeContrast
+
+    @State private var hoverLocation: CGPoint?
+
+    private func resolvedThemeColor(_ dynamicColor: NSColor) -> Color {
+        AppTheme.resolvedColor(
+            dynamicColor,
+            colorScheme: colorScheme,
+            contrast: colorSchemeContrast
+        )
+    }
+
+    var body: some View {
+        Canvas { context, size in
+            guard let hoverLocation else { return }
+            let plot = CGRect(
+                x: inset.leading,
+                y: inset.top,
+                width: max(1, size.width - inset.leading - inset.trailing),
+                height: max(1, size.height - inset.top - inset.bottom)
+            )
+            guard plot.contains(hoverLocation),
+                  let hovered = SpectroscopyPlotView.nearestSample(
+                      at: hoverLocation,
+                      plot: plot,
+                      ranges: ranges.tuple,
+                      seriesEntries: seriesEntries,
+                      focusedSpectrumID: focusedSpectrumID
+                  ) else {
+                return
+            }
+            drawHoverCrosshair(hovered, context: &context, plot: plot)
+        }
+        .onContinuousHover(coordinateSpace: .local) { phase in
+            switch phase {
+            case .active(let location):
+                hoverLocation = location
+            case .ended:
+                hoverLocation = nil
+            }
+        }
+    }
 
     private func drawHoverCrosshair(
-        _ hovered: HoveredSample,
+        _ hovered: SpectroscopyPlotView.HoveredSample,
         context: inout GraphicsContext,
         plot: CGRect
     ) {
@@ -799,8 +1227,8 @@ struct SpectroscopyPlotView: View {
         context.fill(dotPath, with: .color(curveColor))
         context.stroke(dotPath, with: .color(canvasBgColor), lineWidth: 1.5)
 
-        let xLabel = Self.formattedCoordinateValue(hovered.xValue, columnName: xColumn)
-        let yLabel = Self.formattedCoordinateValue(hovered.yValue, columnName: yColumn)
+        let xLabel = SpectroscopyPlotView.formattedCoordinateValue(hovered.xValue, columnName: xColumn)
+        let yLabel = SpectroscopyPlotView.formattedCoordinateValue(hovered.yValue, columnName: yColumn)
         let readoutString = "(\(xLabel), \(yLabel))"
         let readoutText = Text(readoutString)
             .font(AppTheme.Typography.plotAxis.monospacedDigit())
@@ -845,283 +1273,6 @@ struct SpectroscopyPlotView: View {
             resolvedReadout,
             at: CGPoint(x: pillRect.minX + hPad, y: pillRect.midY),
             anchor: .leading
-        )
-    }
-
-    nonisolated internal static func nearestSample(
-        at hoverPoint: CGPoint,
-        plot: CGRect,
-        ranges: (xMin: Double, xMax: Double, yMin: Double, yMax: Double),
-        group: SpectroscopyGroup,
-        spectra: [SpectroscopyFile],
-        focusedSpectrumID: SpectroscopyFile.ID?,
-        xColumn: String,
-        yColumn: String
-    ) -> HoveredSample? {
-        guard plot.width > 0, plot.height > 0 else { return nil }
-        let xSpan = max(1e-30, ranges.xMax - ranges.xMin)
-        let ySpan = max(1e-30, ranges.yMax - ranges.yMin)
-
-        let candidates: [SpectroscopyFile]
-        if let focusedSpectrumID,
-           let focused = spectra.first(where: { $0.id == focusedSpectrumID }),
-           focused.curve.isDataLoaded {
-            candidates = [focused]
-        } else {
-            candidates = spectra
-        }
-
-        var best: HoveredSample?
-        var bestDistanceSquared = Double.infinity
-
-        for spectrum in candidates {
-            guard let series = group.columnSeries(
-                for: spectrum,
-                xColumn: xColumn,
-                yColumn: yColumn
-            ) else {
-                continue
-            }
-            let count = min(series.x.count, series.y.count)
-            let style = spectrumVisualStyle(for: spectrum)
-
-            for index in 0..<count {
-                let xValue = series.x[index]
-                let yValue = series.y[index]
-                guard xValue.isFinite, yValue.isFinite else { continue }
-                let px = plot.minX
-                    + CGFloat((xValue - ranges.xMin) / xSpan) * plot.width
-                let py = plot.maxY
-                    - CGFloat((yValue - ranges.yMin) / ySpan) * plot.height
-                let dx = Double(px - hoverPoint.x)
-                let dy = Double(py - hoverPoint.y)
-                let distSq = dx * dx + dy * dy
-                if distSq < bestDistanceSquared {
-                    bestDistanceSquared = distSq
-                    best = HoveredSample(
-                        spectrumID: spectrum.id,
-                        spectrumFilename: spectrum.filename,
-                        style: style,
-                        xValue: xValue,
-                        yValue: yValue,
-                        plotPoint: CGPoint(x: px, y: py)
-                    )
-                }
-            }
-        }
-        return best
-    }
-
-    nonisolated internal static func extractedPhysicalUnit(from columnName: String) -> String {
-        var working = columnName.trimmingCharacters(in: .whitespacesAndNewlines)
-        while working.hasSuffix(")"), let openIndex = working.lastIndex(of: "(") {
-            let closeIndex = working.index(before: working.endIndex)
-            let inner = String(working[working.index(after: openIndex)..<closeIndex])
-                .trimmingCharacters(in: .whitespacesAndNewlines)
-            if !inner.isEmpty,
-               inner.allSatisfy(\.isNumber) {
-                // Strip deduplication suffix like "(2)" and inspect the preceding unit group.
-                working = String(working[..<openIndex])
-                    .trimmingCharacters(in: .whitespacesAndNewlines)
-                continue
-            }
-            return inner
-        }
-        return ""
-    }
-
-    nonisolated internal static func formattedCoordinateValue(
-        _ value: Double,
-        columnName: String
-    ) -> String {
-        guard value.isFinite else { return "—" }
-        let unit = extractedPhysicalUnit(from: columnName)
-        return SingleViewerColorbarModel.formatPhysicalValue(
-            value,
-            unit: unit,
-            maxFractionDigits: 2
-        )
-    }
-
-    private func curvePath(
-        series: (x: [Double], y: [Double]),
-        plot: CGRect,
-        ranges: (xMin: Double, xMax: Double, yMin: Double, yMax: Double)
-    ) -> Path {
-        Self.curvePath(
-            series: series,
-            plot: plot,
-            ranges: ranges,
-            liveResizing: liveResizing
-        )
-    }
-
-    internal static func curvePath(
-        series: (x: [Double], y: [Double]),
-        plot: CGRect,
-        ranges: (xMin: Double, xMax: Double, yMin: Double, yMax: Double),
-        liveResizing: Bool = false
-    ) -> Path {
-        let count = min(series.x.count, series.y.count)
-        let xSpan = max(1e-30, ranges.xMax - ranges.xMin)
-        let ySpan = max(1e-30, ranges.yMax - ranges.yMin)
-        var path = Path()
-        var didMove = false
-        func addPoint(_ xValue: Double, _ yValue: Double) {
-            guard xValue.isFinite, yValue.isFinite else {
-                didMove = false
-                return
-            }
-            let x = plot.minX
-                + CGFloat((xValue - ranges.xMin) / xSpan) * plot.width
-            let y = plot.maxY
-                - CGFloat((yValue - ranges.yMin) / ySpan) * plot.height
-            let point = CGPoint(x: x, y: y)
-            if didMove {
-                path.addLine(to: point)
-            } else {
-                path.move(to: point)
-                didMove = true
-            }
-        }
-
-        let targetPoints = max(2, Int(plot.width / 2))
-        guard liveResizing, count > targetPoints * 2 else {
-            for index in 0..<count {
-                addPoint(series.x[index], series.y[index])
-            }
-            return path
-        }
-
-        // Min/max decimation preserves peaks while cutting stroke work.
-        let bucketCount = max(1, targetPoints)
-        let bucketSize = max(1, count / bucketCount)
-        var index = 0
-        while index < count {
-            let end = min(index + bucketSize, count)
-            var lowest = Double.infinity
-            var highest = -Double.infinity
-            var lowestX = 0.0
-            var highestX = 0.0
-            for sample in index..<end {
-                let x = series.x[sample]
-                let y = series.y[sample]
-                guard x.isFinite, y.isFinite else { continue }
-                if y < lowest {
-                    lowest = y
-                    lowestX = x
-                }
-                if y > highest {
-                    highest = y
-                    highestX = x
-                }
-            }
-            if lowest.isFinite {
-                if lowestX <= highestX {
-                    addPoint(lowestX, lowest)
-                    addPoint(highestX, highest)
-                } else {
-                    addPoint(highestX, highest)
-                    addPoint(lowestX, lowest)
-                }
-            } else {
-                didMove = false
-            }
-            index = end
-        }
-        return path
-    }
-
-    private var plotAccessibilityValue: String {
-        let curveText = spectra.count == 1
-            ? "1 visible curve"
-            : "\(spectra.count) visible curves"
-        let focusedText: String
-        if let focusedSpectrum = spectra.first(where: {
-            $0.id == focusedSpectrumID
-        }) {
-            focusedText = ", focused \(focusedSpectrum.filename)"
-        } else {
-            focusedText = ""
-        }
-        let curveDetails = spectra.prefix(18).map {
-            "\($0.filename), "
-                + spectrumStyleDescription(for: $0)
-        }.joined(separator: "; ")
-        var statusSuffix = ""
-        switch loadStatus {
-        case .ready:
-            break
-        case .loading(let pendingCount, _):
-            statusSuffix = ", loading \(pendingCount) curve\(pendingCount == 1 ? "" : "s")"
-        case .failed(let messages, _):
-            statusSuffix = ", load error: \(messages.joined(separator: "; "))"
-        }
-        return "X axis \(xColumn), Y axis \(yColumn), "
-            + curveText
-            + ". Curves: \(curveDetails)"
-            + focusedText
-            + statusSuffix
-    }
-
-    internal static func dataRanges(
-        for spectra: [SpectroscopyFile],
-        in group: SpectroscopyGroup,
-        xColumn: String,
-        yColumn: String
-    ) -> (xMin: Double, xMax: Double, yMin: Double, yMax: Double) {
-        var xMin = Double.infinity
-        var xMax = -Double.infinity
-        var yMin = Double.infinity
-        var yMax = -Double.infinity
-        var hasX = false
-        var hasY = false
-        for spectrum in spectra {
-            guard let series = group.columnSeries(
-                for: spectrum,
-                xColumn: xColumn,
-                yColumn: yColumn
-            ) else {
-                continue
-            }
-            let count = min(series.x.count, series.y.count)
-            for index in 0..<count {
-                let x = series.x[index]
-                let y = series.y[index]
-                if x.isFinite {
-                    xMin = Swift.min(xMin, x)
-                    xMax = Swift.max(xMax, x)
-                    hasX = true
-                }
-                if y.isFinite {
-                    yMin = Swift.min(yMin, y)
-                    yMax = Swift.max(yMax, y)
-                    hasY = true
-                }
-            }
-        }
-        let resolvedXMin = hasX ? xMin : 0
-        var resolvedXMax = hasX ? xMax : 1
-        var resolvedYMin = hasY ? yMin : 0
-        var resolvedYMax = hasY ? yMax : 1
-        if resolvedXMax <= resolvedXMin {
-            resolvedXMax = resolvedXMin + 1
-        }
-        if resolvedYMax <= resolvedYMin {
-            resolvedYMax = resolvedYMin + 1
-        }
-        let yPad = (resolvedYMax - resolvedYMin) * 0.06
-        resolvedYMin -= yPad
-        resolvedYMax += yPad
-        return (resolvedXMin, resolvedXMax, resolvedYMin, resolvedYMax)
-    }
-
-    private func dataRanges() -> (xMin: Double, xMax: Double, yMin: Double, yMax: Double) {
-        Self.dataRanges(
-            for: spectra,
-            in: group,
-            xColumn: xColumn,
-            yColumn: yColumn
         )
     }
 }

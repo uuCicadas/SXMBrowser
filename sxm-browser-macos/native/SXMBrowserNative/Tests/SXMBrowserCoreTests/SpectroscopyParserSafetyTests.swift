@@ -330,3 +330,145 @@ func headerLoadingReadsOnlyHeaderMetadataAndLoadsCurveDataLazily() async throws 
     }.value
     #expect(wasCancelled)
 }
+
+@Test
+func byteParserHandlesEngineeringSuffixesScientificBoundaryAndMalformedTokensAccurately() throws {
+    let dir = FileManager.default.temporaryDirectory
+        .appendingPathComponent("spectroscopy-byte-edge-\(UUID().uuidString)", isDirectory: true)
+    try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(at: dir) }
+
+    // 1. Valid tricky numbers across CR, CRLF, LF, space-delimited & tab-delimited rows.
+    let validURL = dir.appendingPathComponent("valid-edge.dat")
+    let validRows = [
+        "0.000001\t-0.00000123\t0.000",
+        "-0.0\t688.89470E-18\t1.23e-35",
+        "1.23e40\t1.2345678901234567\t1234567890123456.789",
+        "0x1.fp3\t10f\t20p",
+        "30n\t1.5 u\t2.5 µ",
+        "5m\t2k\t3M",
+        "4G\tN/A\t-Inf",
+        "NaN\t+Infinity\t1e400",
+    ]
+    let validContent = "Experiment\tBias Spectroscopy\r\n[DATA]\r\nBias (V)\tCurrent (A)\tAux (V)\r"
+        + validRows.joined(separator: "\n") + "\n"
+    try Data(validContent.utf8).write(to: validURL)
+
+    let parser = SpectroscopyParser()
+    let header = try parser.loadHeader(validURL)
+    let loaded = try parser.loadCurveData(for: header)
+    let eager = try parser.loadFile(validURL)
+
+    #expect(loaded.id == header.curve.id)
+    #expect(loaded.modifiedTime == header.modifiedTime)
+    #expect(loaded.columnSchema == header.curve.columnSchema)
+    #expect(loaded.columns == eager.curve.columns)
+    #expect(loaded.x == eager.curve.x)
+    #expect(loaded.y == eager.curve.y)
+
+    let col0 = try #require(loaded.valuesByColumn["Bias (V)"])
+    let col1 = try #require(loaded.valuesByColumn["Current (A)"])
+    let col2 = try #require(loaded.valuesByColumn["Aux (V)"])
+    #expect(col0.count == 8)
+
+    #expect(abs(col0[0] - 1e-6) < 1e-20)
+    #expect(abs(col1[0] + 1.23e-6) < 1e-20)
+    #expect(col2[0] == 0.0)
+
+    #expect(col0[1] == 0.0)
+    #expect(abs(col1[1] - 688.89470e-18) < 1e-32)
+    #expect(abs(col2[1] - 1.23e-35) < 1e-49)
+
+    #expect(abs(col0[2] - 1.23e40) / 1.23e40 < 1e-15)
+    #expect(col1[2] == 1.2345678901234567)
+    #expect(col2[2] == 1234567890123456.789)
+
+    #expect(col0[3] == 15.5)
+    #expect(abs(col1[3] - 10e-15) < 1e-28)
+    #expect(abs(col2[3] - 20e-12) < 1e-25)
+
+    #expect(abs(col0[4] - 30e-9) < 1e-22)
+    #expect(abs(col1[4] - 1.5e-6) < 1e-20)
+    #expect(abs(col2[4] - 2.5e-6) < 1e-20)
+
+    #expect(abs(col0[5] - 5e-3) < 1e-16)
+    #expect(col1[5] == 2_000.0)
+    #expect(col2[5] == 3_000_000.0)
+
+    #expect(col0[6] == 4_000_000_000.0)
+    #expect(col1[6].isNaN)
+    #expect(col2[6].isNaN)
+
+    #expect(col0[7].isNaN)
+    #expect(col1[7].isNaN)
+    #expect(col2[7].isNaN)
+
+    // 2. Space-delimited valid rows + malformed edge tokens rejected cleanly.
+    let malformedURL = dir.appendingPathComponent("malformed-edge.dat")
+    var malformedBytes = Data("Experiment\tBias\n[DATA]\nBias (V)\tCurrent (A)\n".utf8)
+    malformedBytes.append(Data("1.0 2.0\n".utf8))
+    malformedBytes.append(Data("3.0 4.0\n".utf8))
+    malformedBytes.append(Data("1.0e\t2.0\n".utf8))
+    malformedBytes.append(Data("1.0e+\t2.0\n".utf8))
+    malformedBytes.append(Data("1.2abc\t2.0\n".utf8))
+    malformedBytes.append(Data("inf m\t2.0\n".utf8))
+    malformedBytes.append(Data(".\t2.0\n".utf8))
+    malformedBytes.append(Data("+\t2.0\n".utf8))
+    malformedBytes.append(contentsOf: Array("1".utf8) + [0x00] + Array("2\t2.0\n".utf8))
+    malformedBytes.append(Data("5.0 6.0 7.0\n".utf8))
+    try malformedBytes.write(to: malformedURL)
+
+    let report = try parser.scanFolder(dir)
+    let malformedFile = try #require(report.items.first { $0.filename == "malformed-edge.dat" })
+    #expect(malformedFile.curve.x == [1.0, 3.0])
+    #expect(malformedFile.curve.y == [2.0, 4.0])
+    let malformedIssue = try #require(report.issues.first { $0.file.lastPathComponent == "malformed-edge.dat" })
+    #expect(malformedIssue.badLineCount == 8)
+}
+
+@Test
+func loadCurveDataMatchesHeaderSchemaAcross256KiBBoundaryAndLatin1DataBytes() throws {
+    let url = FileManager.default.temporaryDirectory
+        .appendingPathComponent("spectroscopy-boundary-latin1-\(UUID().uuidString).dat")
+    defer { try? FileManager.default.removeItem(at: url) }
+
+    // Put [DATA] near the 256 KiB sniff window so the UTF-8 column line crosses 262,144 bytes,
+    // and include a Latin-1 0xB5 ('µ') suffix in a data row that fails strict whole-file UTF-8.
+    let padding = String(repeating: "A", count: 262_100)
+    var data = Data("Experiment\tBias Spectroscopy\nComment\t\(padding)\n[DATA]\n".utf8)
+    data.append(Data("Bias (µV)\tCurrent (Δf)\n".utf8))
+    data.append(Data("0\t10\n".utf8))
+    data.append(Data("1\t20".utf8))
+    data.append(0xB5) // ISO-Latin-1 'µ'
+    data.append(Data("\n".utf8))
+    try data.write(to: url)
+
+    let parser = SpectroscopyParser()
+    let customModifiedTime = Date(timeIntervalSince1970: 1_750_000_123)
+    let header = try parser.loadHeader(url)
+    #expect(header.curve.columns == ["Bias (µV)", "Current (Δf)"])
+
+    let headerWithCustomTime = SpectroscopyFile(
+        id: header.id,
+        path: header.path,
+        filename: header.filename,
+        kind: header.kind,
+        experiment: header.experiment,
+        experimentIdentity: header.experimentIdentity,
+        modifiedTime: customModifiedTime,
+        savedTime: header.savedTime,
+        position: header.position,
+        xLabel: header.xLabel,
+        yLabel: header.yLabel,
+        colorIndex: header.colorIndex,
+        curve: header.curve
+    )
+    let loadedCurve = try parser.loadCurveData(for: headerWithCustomTime)
+    #expect(loadedCurve.id == header.curve.id)
+    #expect(loadedCurve.modifiedTime == customModifiedTime)
+    #expect(loadedCurve.columnSchema == header.curve.columnSchema)
+    #expect(loadedCurve.columns == ["Bias (µV)", "Current (Δf)"])
+    #expect(loadedCurve.x == [0, 1])
+    #expect(abs(loadedCurve.y[0] - 10) < 1e-12)
+    #expect(abs(loadedCurve.y[1] - 20e-6) < 1e-18)
+}

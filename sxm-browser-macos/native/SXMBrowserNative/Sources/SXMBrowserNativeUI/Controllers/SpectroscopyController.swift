@@ -416,18 +416,35 @@ public final class SpectroscopyController {
     internal func resolvedPlotContext(
         for presentation: PresentedSpectroscopyGroup
     ) -> ResolvedPlotContext {
-        let resolvedGroup = resolvedSpectroscopyGroup(presentation.group)
-        let visibleSpectra = resolvedVisibleSpectra(
-            in: resolvedGroup,
-            presentation: presentation
-        )
-        let curveErrors = curveErrorMessages(for: visibleSpectra)
+        let resolvedGroup: SpectroscopyGroup
+        let visibleSpectra: [SpectroscopyFile]
+        let curveErrors: [SpectroscopyFile.ID: String]
+        let scopedToken: UInt64
+
+        if let curvePipeline {
+            let plotState = curvePipeline.resolvedPlotState(
+                for: presentation.group,
+                visibleSpectra: presentation.visibleSpectra
+            )
+            resolvedGroup = plotState.resolvedGroup
+            visibleSpectra = plotState.visibleSpectra
+            curveErrors = plotState.curveErrors
+            scopedToken = plotState.scopedInvalidationToken
+        } else {
+            resolvedGroup = presentation.group
+            visibleSpectra = resolvedVisibleSpectra(
+                in: resolvedGroup,
+                presentation: presentation
+            )
+            curveErrors = [:]
+            scopedToken = 0
+        }
+
         let needsCurveLoad = visibleSpectra.contains {
             !$0.curve.isDataLoaded && curveErrors[$0.id] == nil
         }
-        let generation = curvePipeline?.invalidationGeneration ?? 0
         let loadTaskID: String? = needsCurveLoad
-            ? "\(presentation.renderID)|\(generation)"
+            ? "\(presentation.renderID)|\(scopedToken)"
             : nil
         let errorMessages = visibleSpectra.compactMap { spectrum -> String? in
             guard !spectrum.curve.isDataLoaded else { return nil }

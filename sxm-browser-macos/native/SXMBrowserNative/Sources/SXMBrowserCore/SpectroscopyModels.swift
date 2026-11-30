@@ -19,11 +19,7 @@ public enum SpectroscopyExperimentIdentity {
         experiment: String?,
         fallbackKind kind: SpectroscopyKind
     ) -> String {
-        let normalized = (experiment ?? "")
-            .precomposedStringWithCanonicalMapping
-            .split(whereSeparator: \.isWhitespace)
-            .joined(separator: " ")
-            .lowercased(with: Locale(identifier: "en_US_POSIX"))
+        let normalized = SpectroscopyColumnSchema.normalize(experiment ?? "")
         return normalized.isEmpty ? kind.rawValue : normalized
     }
 }
@@ -39,11 +35,48 @@ public struct SpectroscopyColumnSchema: Codable, Hashable, Sendable {
     }
 
     public static func normalize(_ column: String) -> String {
-        column
+        if let asciiNormalized = normalizeASCIIFastPath(column) {
+            return asciiNormalized
+        }
+        return column
             .precomposedStringWithCanonicalMapping
             .split(whereSeparator: \.isWhitespace)
             .joined(separator: " ")
             .lowercased(with: Locale(identifier: "en_US_POSIX"))
+    }
+
+    public static func == (lhs: SpectroscopyColumnSchema, rhs: SpectroscopyColumnSchema) -> Bool {
+        lhs.fingerprint == rhs.fingerprint && lhs.normalizedColumns == rhs.normalizedColumns
+    }
+
+    public func hash(into hasher: inout Hasher) {
+        hasher.combine(fingerprint)
+        hasher.combine(normalizedColumns)
+    }
+
+    private static func normalizeASCIIFastPath(_ input: String) -> String? {
+        var output: [UInt8] = []
+        output.reserveCapacity(input.utf8.count)
+        var pendingSpace = false
+        for byte in input.utf8 {
+            guard byte < 0x80 else { return nil }
+            if byte == 0x20 || (byte >= 0x09 && byte <= 0x0D) {
+                if !output.isEmpty {
+                    pendingSpace = true
+                }
+                continue
+            }
+            if pendingSpace {
+                output.append(0x20)
+                pendingSpace = false
+            }
+            if byte >= 0x41 && byte <= 0x5A {
+                output.append(byte &+ 32)
+            } else {
+                output.append(byte)
+            }
+        }
+        return String(decoding: output, as: UTF8.self)
     }
 }
 
@@ -106,6 +139,30 @@ public struct SpectroscopyCurve: Identifiable, Hashable, Sendable {
         y: [Double],
         isDataLoaded: Bool = true
     ) {
+        self.init(
+            id: id,
+            filename: filename,
+            modifiedTime: modifiedTime,
+            columns: columns,
+            valuesByColumn: valuesByColumn,
+            x: x,
+            y: y,
+            columnSchema: nil,
+            isDataLoaded: isDataLoaded
+        )
+    }
+
+    package init(
+        id: UUID = UUID(),
+        filename: String,
+        modifiedTime: Date,
+        columns: [String],
+        valuesByColumn: [String: [Double]],
+        x: [Double],
+        y: [Double],
+        columnSchema: SpectroscopyColumnSchema?,
+        isDataLoaded: Bool = true
+    ) {
         self.id = id
         self.filename = filename
         self.modifiedTime = modifiedTime
@@ -113,7 +170,7 @@ public struct SpectroscopyCurve: Identifiable, Hashable, Sendable {
         self.valuesByColumn = valuesByColumn
         self.x = x
         self.y = y
-        self.columnSchema = SpectroscopyColumnSchema(columns: columns)
+        self.columnSchema = columnSchema ?? SpectroscopyColumnSchema(columns: columns)
         self.isDataLoaded = isDataLoaded
     }
 
@@ -205,6 +262,54 @@ public struct SpectroscopyFile: Identifiable, Hashable, Sendable {
         self.curve = curve
     }
 
+    private init(
+        id: UUID,
+        path: URL,
+        filename: String,
+        kind: SpectroscopyKind,
+        experiment: String,
+        precomputedExperimentIdentity: String,
+        modifiedTime: Date,
+        savedTime: Date?,
+        position: (x: Double, y: Double)?,
+        xLabel: String,
+        yLabel: String,
+        colorIndex: Int,
+        curve: SpectroscopyCurve
+    ) {
+        self.id = id
+        self.path = path
+        self.filename = filename
+        self.kind = kind
+        self.experiment = experiment
+        self.experimentIdentity = precomputedExperimentIdentity
+        self.modifiedTime = modifiedTime
+        self.savedTime = savedTime
+        self.position = position
+        self.xLabel = xLabel
+        self.yLabel = yLabel
+        self.colorIndex = colorIndex
+        self.curve = curve
+    }
+
+    package func withCurve(_ curve: SpectroscopyCurve) -> SpectroscopyFile {
+        SpectroscopyFile(
+            id: id,
+            path: path,
+            filename: filename,
+            kind: kind,
+            experiment: experiment,
+            precomputedExperimentIdentity: experimentIdentity,
+            modifiedTime: modifiedTime,
+            savedTime: savedTime,
+            position: position,
+            xLabel: xLabel,
+            yLabel: yLabel,
+            colorIndex: colorIndex,
+            curve: curve
+        )
+    }
+
     public static func == (lhs: SpectroscopyFile, rhs: SpectroscopyFile) -> Bool {
         lhs.id == rhs.id
     }
@@ -227,6 +332,11 @@ public struct SpectroscopyGroup: Identifiable, Hashable, Sendable {
     public let spectra: [SpectroscopyFile]
     public let renderID: String
 
+    private let spectrumIDSet: Set<SpectroscopyFile.ID>
+    private let availableColumnList: [String]
+    private let columnIndexByExactName: [String: Int]
+    private let uniqueColumnIndexByNormalizedName: [String: Int]
+
     public init?(sxm: SXMMetadata, key: SpectroscopyGroupKey, spectra: [SpectroscopyFile]) {
         guard !spectra.isEmpty,
               spectra.allSatisfy({
@@ -240,6 +350,30 @@ public struct SpectroscopyGroup: Identifiable, Hashable, Sendable {
             lhs.filename.localizedStandardCompare(rhs.filename) == .orderedAscending
         }
         let stableID = "\(sxm.id.uuidString)-\(key.fingerprint)"
+        let columns = ordered[0].curve.columns
+        var exactMap: [String: Int] = Dictionary(minimumCapacity: columns.count)
+        for (index, name) in columns.enumerated() where exactMap[name] == nil {
+            exactMap[name] = index
+        }
+        var normalizedCounts: [String: Int] = Dictionary(
+            minimumCapacity: key.columnSchema.normalizedColumns.count
+        )
+        var normalizedFirstIndex: [String: Int] = Dictionary(
+            minimumCapacity: key.columnSchema.normalizedColumns.count
+        )
+        for (index, normalized) in key.columnSchema.normalizedColumns.enumerated() {
+            normalizedCounts[normalized, default: 0] += 1
+            if normalizedFirstIndex[normalized] == nil {
+                normalizedFirstIndex[normalized] = index
+            }
+        }
+        var uniqueNormMap: [String: Int] = Dictionary(minimumCapacity: normalizedCounts.count)
+        for (normalized, count) in normalizedCounts where count == 1 {
+            if let index = normalizedFirstIndex[normalized], columns.indices.contains(index) {
+                uniqueNormMap[normalized] = index
+            }
+        }
+
         self.id = stableID
         self.sxmID = sxm.id
         self.sxmFilename = sxm.filename
@@ -251,6 +385,77 @@ public struct SpectroscopyGroup: Identifiable, Hashable, Sendable {
         self.yLabel = ordered.first?.yLabel ?? "Y"
         self.spectra = ordered
         self.renderID = "\(stableID)-\(ordered.map { $0.id.uuidString }.joined(separator: ","))"
+        self.spectrumIDSet = Set(ordered.map(\.id))
+        self.availableColumnList = columns
+        self.columnIndexByExactName = exactMap
+        self.uniqueColumnIndexByNormalizedName = uniqueNormMap
+    }
+
+    private init(
+        id: String,
+        sxmID: SXMMetadata.ID,
+        sxmFilename: String,
+        kind: SpectroscopyKind,
+        experiment: String,
+        experimentIdentity: String,
+        columnSchema: SpectroscopyColumnSchema,
+        xLabel: String,
+        yLabel: String,
+        spectra: [SpectroscopyFile],
+        renderID: String,
+        spectrumIDSet: Set<SpectroscopyFile.ID>,
+        availableColumnList: [String],
+        columnIndexByExactName: [String: Int],
+        uniqueColumnIndexByNormalizedName: [String: Int]
+    ) {
+        self.id = id
+        self.sxmID = sxmID
+        self.sxmFilename = sxmFilename
+        self.kind = kind
+        self.experiment = experiment
+        self.experimentIdentity = experimentIdentity
+        self.columnSchema = columnSchema
+        self.xLabel = xLabel
+        self.yLabel = yLabel
+        self.spectra = spectra
+        self.renderID = renderID
+        self.spectrumIDSet = spectrumIDSet
+        self.availableColumnList = availableColumnList
+        self.columnIndexByExactName = columnIndexByExactName
+        self.uniqueColumnIndexByNormalizedName = uniqueColumnIndexByNormalizedName
+    }
+
+    /// Fast substitution helper used when hydrating loaded curves into an existing group
+    /// without re-sorting, re-fingerprinting, or constructing a proxy SXM.
+    package func replacingSpectraPreservingOrder(
+        _ updatedSpectra: [SpectroscopyFile]
+    ) -> SpectroscopyGroup {
+        guard updatedSpectra.count == spectra.count else { return self }
+        for (existing, replacement) in zip(spectra, updatedSpectra) {
+            guard existing.id == replacement.id,
+                  replacement.kind == kind,
+                  replacement.experimentIdentity == experimentIdentity,
+                  replacement.curve.columnSchema == columnSchema else {
+                return self
+            }
+        }
+        return SpectroscopyGroup(
+            id: id,
+            sxmID: sxmID,
+            sxmFilename: sxmFilename,
+            kind: kind,
+            experiment: experiment,
+            experimentIdentity: experimentIdentity,
+            columnSchema: columnSchema,
+            xLabel: xLabel,
+            yLabel: yLabel,
+            spectra: updatedSpectra,
+            renderID: renderID,
+            spectrumIDSet: spectrumIDSet,
+            availableColumnList: availableColumnList,
+            columnIndexByExactName: columnIndexByExactName,
+            uniqueColumnIndexByNormalizedName: uniqueColumnIndexByNormalizedName
+        )
     }
 
     public static func compatibleGroups(
@@ -281,19 +486,18 @@ public struct SpectroscopyGroup: Identifiable, Hashable, Sendable {
     }
 
     public var availableColumns: [String] {
-        spectra.first?.curve.columns ?? []
+        availableColumnList
     }
 
     public func canonicalColumn(matching column: String) -> String? {
-        if availableColumns.contains(column) {
-            return column
+        if let exactIndex = columnIndexByExactName[column] {
+            return availableColumnList[exactIndex]
         }
         let normalizedColumn = SpectroscopyColumnSchema.normalize(column)
-        let matches = availableColumns.filter {
-            SpectroscopyColumnSchema.normalize($0) == normalizedColumn
+        guard let index = uniqueColumnIndexByNormalizedName[normalizedColumn] else {
+            return nil
         }
-        guard matches.count == 1 else { return nil }
-        return matches[0]
+        return availableColumnList[index]
     }
 
     public func points(
@@ -336,21 +540,53 @@ public struct SpectroscopyGroup: Identifiable, Hashable, Sendable {
         return (xValues, yValues)
     }
 
+    package func resolvedColumnIndices(
+        xColumn: String,
+        yColumn: String
+    ) -> (xIndex: Int, yIndex: Int)? {
+        guard let xIndex = columnIndex(matching: xColumn),
+              let yIndex = columnIndex(matching: yColumn) else {
+            return nil
+        }
+        return (xIndex, yIndex)
+    }
+
+    package func columnSeries(
+        for spectrum: SpectroscopyFile,
+        xIndex: Int,
+        yIndex: Int
+    ) -> (x: [Double], y: [Double])? {
+        guard spectrumIDSet.contains(spectrum.id),
+              spectrum.kind == kind,
+              spectrum.curve.columnSchema == columnSchema,
+              spectrum.curve.columns.indices.contains(xIndex),
+              spectrum.curve.columns.indices.contains(yIndex),
+              let xValues = spectrum.curve.valuesByColumn[spectrum.curve.columns[xIndex]],
+              let yValues = spectrum.curve.valuesByColumn[spectrum.curve.columns[yIndex]] else {
+            return nil
+        }
+        return (xValues, yValues)
+    }
+
+    private func columnIndex(matching column: String) -> Int? {
+        if let exactIndex = columnIndexByExactName[column] {
+            return exactIndex
+        }
+        let normalizedColumn = SpectroscopyColumnSchema.normalize(column)
+        return uniqueColumnIndexByNormalizedName[normalizedColumn]
+    }
+
     private func resolvedColumnIndices(
         for spectrum: SpectroscopyFile,
         xColumn: String,
         yColumn: String
     ) -> (xIndex: Int, yIndex: Int)? {
-        guard spectra.contains(where: { $0.id == spectrum.id }),
+        guard spectrumIDSet.contains(spectrum.id),
               spectrum.kind == kind,
-              spectrum.curve.columnSchema == columnSchema,
-              let canonicalX = canonicalColumn(matching: xColumn),
-              let canonicalY = canonicalColumn(matching: yColumn),
-              let xIndex = availableColumns.firstIndex(of: canonicalX),
-              let yIndex = availableColumns.firstIndex(of: canonicalY) else {
+              spectrum.curve.columnSchema == columnSchema else {
             return nil
         }
-        return (xIndex, yIndex)
+        return resolvedColumnIndices(xColumn: xColumn, yColumn: yColumn)
     }
 
     public static func == (lhs: SpectroscopyGroup, rhs: SpectroscopyGroup) -> Bool {

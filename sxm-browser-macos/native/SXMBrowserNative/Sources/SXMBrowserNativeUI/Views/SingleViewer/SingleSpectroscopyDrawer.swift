@@ -303,18 +303,24 @@ struct SingleSpectroscopyDrawer: View {
         _ activeGroup: PresentedSpectroscopyGroup
     ) -> some View {
         GeometryReader { proxy in
-            if proxy.size.width >= 560 {
-                let legendWidth = min(
-                    CGFloat(228),
-                    max(CGFloat(196), proxy.size.width * 0.28)
-                )
-                HStack(spacing: AppTheme.Spacing.md) {
-                    drawerPlot(activeGroup)
-                        .frame(
-                            maxWidth: .infinity,
-                            maxHeight: .infinity
-                        )
+            let isWideLayout = proxy.size.width >= 560
+            let legendWidth = min(
+                CGFloat(228),
+                max(CGFloat(196), proxy.size.width * 0.28)
+            )
+            HStack(spacing: isWideLayout ? AppTheme.Spacing.md : 0) {
+                drawerPlot(activeGroup)
+                    .frame(
+                        maxWidth: .infinity,
+                        maxHeight: .infinity
+                    )
+                    .overlay(alignment: .topTrailing) {
+                        if !isWideLayout {
+                            compactLegendButton(activeGroup)
+                        }
+                    }
 
+                if isWideLayout {
                     SpectroscopyLegend(
                         model: model,
                         presentation: activeGroup
@@ -322,48 +328,42 @@ struct SingleSpectroscopyDrawer: View {
                     .equatable()
                     .frame(width: legendWidth)
                 }
-                .padding(.horizontal, AppTheme.Spacing.md)
-                .padding(.bottom, AppTheme.Spacing.md)
-            } else {
-                ZStack(alignment: .topTrailing) {
-                    drawerPlot(activeGroup)
-                        .frame(
-                            maxWidth: .infinity,
-                            maxHeight: .infinity
-                        )
-
-                    Button {
-                        isLegendPopoverPresented.toggle()
-                    } label: {
-                        Label(
-                            "Curves \(activeGroup.visibleSpectra.count)"
-                                + "/\(activeGroup.allSpectra.count)",
-                            systemImage: "list.bullet"
-                        )
-                    }
-                    .buttonStyle(.bordered)
-                    .controlSize(.small)
-                    .padding(AppTheme.Spacing.sm)
-                    .popover(
-                        isPresented:
-                            $isLegendPopoverPresented,
-                        arrowEdge: .bottom
-                    ) {
-                        SpectroscopyLegend(
-                            model: model,
-                            presentation: activeGroup
-                        )
-                        .equatable()
-                        .frame(width: 310, height: 320)
-                    }
-                    .accessibilityLabel(
-                        "Show spectrum curve legend"
-                    )
-                }
-                .padding(.horizontal, AppTheme.Spacing.md)
-                .padding(.bottom, AppTheme.Spacing.md)
             }
+            .padding(.horizontal, AppTheme.Spacing.md)
+            .padding(.bottom, AppTheme.Spacing.md)
         }
+    }
+
+    private func compactLegendButton(
+        _ activeGroup: PresentedSpectroscopyGroup
+    ) -> some View {
+        Button {
+            isLegendPopoverPresented.toggle()
+        } label: {
+            Label(
+                "Curves \(activeGroup.visibleSpectra.count)"
+                    + "/\(activeGroup.allSpectra.count)",
+                systemImage: "list.bullet"
+            )
+        }
+        .buttonStyle(.bordered)
+        .controlSize(.small)
+        .padding(AppTheme.Spacing.sm)
+        .popover(
+            isPresented:
+                $isLegendPopoverPresented,
+            arrowEdge: .bottom
+        ) {
+            SpectroscopyLegend(
+                model: model,
+                presentation: activeGroup
+            )
+            .equatable()
+            .frame(width: 310, height: 320)
+        }
+        .accessibilityLabel(
+            "Show spectrum curve legend"
+        )
     }
 
     @ViewBuilder
@@ -398,6 +398,7 @@ struct SingleSpectroscopyDrawer: View {
                 showsHoverCrosshair: true,
                 curveErrors: context.curveErrors
             )
+            .equatable()
             .id(
                 "\(activeGroup.renderID)|"
                     + "\(context.xColumn)|\(context.yColumn)"

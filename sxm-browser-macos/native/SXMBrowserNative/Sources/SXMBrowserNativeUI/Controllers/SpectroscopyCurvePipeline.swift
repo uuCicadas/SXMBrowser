@@ -5,8 +5,19 @@ import SXMBrowserCore
 
 @Observable
 @MainActor
+private final class CurveResolutionSignal {
+    var uiRevision: UInt64 = 0
+    @ObservationIgnored var dataVersion: UInt64 = 0
+}
+
+@Observable
+@MainActor
 public final class SpectroscopyCurvePipeline {
     public typealias CurveLoader = @Sendable (_ file: SpectroscopyFile) async throws -> SpectroscopyCurve
+
+    public static var defaultConcurrencyLimit: Int {
+        max(4, min(8, ProcessInfo.processInfo.activeProcessorCount))
+    }
 
     private enum CurveTaskOutcome: Sendable {
         case loaded(SpectroscopyCurve)
@@ -20,9 +31,38 @@ public final class SpectroscopyCurvePipeline {
         var waiterIDs: Set<UUID>
     }
 
+    private struct CachedFileIdentity {
+        let path: URL
+        let modifiedTime: Date
+        let standardizedPath: String
+        let cacheKey: String
+    }
+
+    private struct ResolvedGroupCacheEntry {
+        let resolvedGroup: SpectroscopyGroup
+        let spectrumSignals: [(signal: CurveResolutionSignal, dataVersion: UInt64)]
+        let globalResetRevision: UInt64
+    }
+
+    private struct BatchTarget: Sendable {
+        let index: Int
+        let file: SpectroscopyFile
+        let standardizedPath: String
+        let cacheKey: String
+    }
+
+    private struct BatchWaiter: Sendable {
+        let target: BatchTarget
+        let token: UUID
+        let waiterID: UUID
+        let task: Task<CurveTaskOutcome, Never>
+        let startGlobalGeneration: UInt64
+        let startPathGeneration: UInt64
+    }
+
     public private(set) var invalidationGeneration: UInt64 = 0
-    private var resolutionRevision: UInt64 = 0
-    private var globalInvalidationGeneration: UInt64 = 0
+    private var globalResetRevision: UInt64 = 0
+    @ObservationIgnored private var globalInvalidationGeneration: UInt64 = 0
 
     @ObservationIgnored private let curveCache: ByteLRUCache<String, SpectroscopyCurve>
     @ObservationIgnored private let countLimit: Int
@@ -32,11 +72,14 @@ public final class SpectroscopyCurvePipeline {
     @ObservationIgnored private var keysByStandardizedPath: [String: Set<String>] = [:]
     @ObservationIgnored private var pathByCacheKey: [String: String] = [:]
     @ObservationIgnored private var pathInvalidationGenerations: [String: UInt64] = [:]
+    @ObservationIgnored private var signalsByCacheKey: [String: CurveResolutionSignal] = [:]
+    @ObservationIgnored private var fileIdentityCache: [SpectroscopyFile.ID: CachedFileIdentity] = [:]
+    @ObservationIgnored private var resolvedGroupCache: [String: ResolvedGroupCacheEntry] = [:]
     @ObservationIgnored private let curveLimiter: AsyncLimiter
     @ObservationIgnored private let curveLoader: CurveLoader
 
     public convenience init(
-        concurrencyLimit: Int = 4,
+        concurrencyLimit: Int = SpectroscopyCurvePipeline.defaultConcurrencyLimit,
         countLimit: Int = 256,
         totalCostLimit: Int = 64 * 1024 * 1024
     ) {
@@ -45,15 +88,14 @@ public final class SpectroscopyCurvePipeline {
             countLimit: countLimit,
             totalCostLimit: totalCostLimit,
             curveLoader: { file in
-                try await runDetachedCancellable(priority: .userInitiated) {
-                    try SpectroscopyParser().loadCurveData(for: file)
-                }
+                try Task.checkCancellation()
+                return try SpectroscopyParser().loadCurveData(for: file)
             }
         )
     }
 
     public init(
-        concurrencyLimit: Int = 4,
+        concurrencyLimit: Int = SpectroscopyCurvePipeline.defaultConcurrencyLimit,
         countLimit: Int = 256,
         totalCostLimit: Int = 64 * 1024 * 1024,
         curveLoader: @escaping CurveLoader
@@ -85,107 +127,342 @@ public final class SpectroscopyCurvePipeline {
         return "\(standardizedPath)|\(modifiedBits)|curve"
     }
 
+    private func resolvedIdentity(
+        for file: SpectroscopyFile
+    ) -> (standardizedPath: String, cacheKey: String) {
+        if let cached = fileIdentityCache[file.id],
+           cached.path == file.path,
+           cached.modifiedTime == file.modifiedTime {
+            return (cached.standardizedPath, cached.cacheKey)
+        }
+        let standardizedPath = file.path.standardizedFileURL.path
+        let key = Self.cacheKey(
+            forStandardizedPath: standardizedPath,
+            modifiedTime: file.modifiedTime
+        )
+        fileIdentityCache[file.id] = CachedFileIdentity(
+            path: file.path,
+            modifiedTime: file.modifiedTime,
+            standardizedPath: standardizedPath,
+            cacheKey: key
+        )
+        return (standardizedPath, key)
+    }
+
+    private func signal(forCacheKey key: String) -> CurveResolutionSignal {
+        if let existing = signalsByCacheKey[key] {
+            return existing
+        }
+        let created = CurveResolutionSignal()
+        signalsByCacheKey[key] = created
+        return created
+    }
+
     public func cachedCurve(for file: SpectroscopyFile) -> SpectroscopyCurve? {
-        _ = resolutionRevision
-        return curveCache.value(forKey: Self.cacheKey(for: file))
+        _ = globalResetRevision
+        let (_, key) = resolvedIdentity(for: file)
+        _ = signal(forCacheKey: key).uiRevision
+        return curveCache.value(forKey: key)
     }
 
     public func errorMessage(for file: SpectroscopyFile) -> String? {
-        _ = resolutionRevision
-        return errorsByCacheKey[Self.cacheKey(for: file)]
+        _ = globalResetRevision
+        let (_, key) = resolvedIdentity(for: file)
+        _ = signal(forCacheKey: key).uiRevision
+        return errorsByCacheKey[key]
     }
 
     public func resolveGroup(_ group: SpectroscopyGroup) -> SpectroscopyGroup {
-        _ = resolutionRevision
+        _ = globalResetRevision
         guard group.spectra.contains(where: { !$0.curve.isDataLoaded }) else {
             return group
         }
 
-        var didSubstitute = false
-        let resolvedSpectra = group.spectra.map { spectrum -> SpectroscopyFile in
-            guard !spectrum.curve.isDataLoaded,
-                  let loadedCurve = curveCache.value(forKey: Self.cacheKey(for: spectrum)),
-                  loadedCurve.columnSchema == spectrum.curve.columnSchema else {
-                return spectrum
+        if let cachedEntry = resolvedGroupCache[group.renderID],
+           cachedEntry.globalResetRevision == globalResetRevision {
+            var allVersionsMatch = true
+            for pair in cachedEntry.spectrumSignals {
+                _ = pair.signal.uiRevision
+                if pair.signal.dataVersion != pair.dataVersion {
+                    allVersionsMatch = false
+                }
             }
-            didSubstitute = true
-            return SpectroscopyFile(
-                id: spectrum.id,
-                path: spectrum.path,
-                filename: spectrum.filename,
-                kind: spectrum.kind,
-                experiment: spectrum.experiment,
-                experimentIdentity: spectrum.experimentIdentity,
-                modifiedTime: spectrum.modifiedTime,
-                savedTime: spectrum.savedTime,
-                position: spectrum.position,
-                xLabel: spectrum.xLabel,
-                yLabel: spectrum.yLabel,
-                colorIndex: spectrum.colorIndex,
-                curve: loadedCurve
-            )
+            if allVersionsMatch {
+                return cachedEntry.resolvedGroup
+            }
         }
 
-        guard didSubstitute else {
-            return group
+        var didSubstitute = false
+        var resolvedSpectra: [SpectroscopyFile] = []
+        resolvedSpectra.reserveCapacity(group.spectra.count)
+        var trackedSignals: [(signal: CurveResolutionSignal, dataVersion: UInt64)] = []
+        trackedSignals.reserveCapacity(group.spectra.count)
+
+        for spectrum in group.spectra {
+            guard !spectrum.curve.isDataLoaded else {
+                resolvedSpectra.append(spectrum)
+                continue
+            }
+            let (_, key) = resolvedIdentity(for: spectrum)
+            let sig = signal(forCacheKey: key)
+            _ = sig.uiRevision
+            trackedSignals.append((sig, sig.dataVersion))
+
+            if let loadedCurve = curveCache.value(forKey: key),
+               loadedCurve.columnSchema == spectrum.curve.columnSchema {
+                didSubstitute = true
+                resolvedSpectra.append(spectrum.withCurve(loadedCurve))
+            } else {
+                resolvedSpectra.append(spectrum)
+            }
         }
 
-        let proxySXM = SXMMetadata(
-            id: group.sxmID,
-            path: URL(fileURLWithPath: "/\(group.sxmFilename)"),
-            filename: group.sxmFilename,
-            header: [:],
-            recordedTime: nil,
-            modifiedTime: .distantPast,
-            pixels: (width: 0, height: 0),
-            scanRange: nil,
-            scanOffset: nil,
-            scanAngle: nil,
-            scanDir: nil,
-            zControllerOn: nil,
-            channels: [],
-            defaultChannel: nil
+        let resolvedGroup = didSubstitute
+            ? group.replacingSpectraPreservingOrder(resolvedSpectra)
+            : group
+
+        if resolvedGroupCache.count >= 512,
+           resolvedGroupCache[group.renderID] == nil {
+            resolvedGroupCache.removeAll(keepingCapacity: true)
+        }
+        resolvedGroupCache[group.renderID] = ResolvedGroupCacheEntry(
+            resolvedGroup: resolvedGroup,
+            spectrumSignals: trackedSignals,
+            globalResetRevision: globalResetRevision
         )
-        let key = SpectroscopyGroupKey(
-            kind: group.kind,
-            experiment: group.experimentIdentity,
-            columnSchema: group.columnSchema
-        )
-        return SpectroscopyGroup(
-            sxm: proxySXM,
-            key: key,
-            spectra: resolvedSpectra
-        ) ?? group
+        return resolvedGroup
+    }
+
+    internal func resolvedPlotState(
+        for group: SpectroscopyGroup,
+        visibleSpectra: [SpectroscopyFile]
+    ) -> (
+        resolvedGroup: SpectroscopyGroup,
+        visibleSpectra: [SpectroscopyFile],
+        curveErrors: [SpectroscopyFile.ID: String],
+        scopedInvalidationToken: UInt64
+    ) {
+        let resolvedGroup = resolveGroup(group)
+        let resolvedVisible: [SpectroscopyFile]
+        if visibleSpectra.count == resolvedGroup.spectra.count {
+            resolvedVisible = resolvedGroup.spectra
+        } else {
+            let visibleIDs = Set(visibleSpectra.map(\.id))
+            resolvedVisible = resolvedGroup.spectra.filter { visibleIDs.contains($0.id) }
+        }
+
+        var curveErrors: [SpectroscopyFile.ID: String] = [:]
+        var scopedToken: UInt64 = 14_695_981_039_346_656_037 ^ globalInvalidationGeneration
+        scopedToken &*= 1_099_511_628_211
+        for spectrum in resolvedVisible where !spectrum.curve.isDataLoaded {
+            let (standardizedPath, key) = resolvedIdentity(for: spectrum)
+            _ = signal(forCacheKey: key).uiRevision
+            if let message = errorsByCacheKey[key] {
+                curveErrors[spectrum.id] = message
+            }
+            let pathGen = pathInvalidationGenerations[standardizedPath] ?? 0
+            scopedToken = (scopedToken ^ pathGen) &* 1_099_511_628_211
+        }
+        return (resolvedGroup, resolvedVisible, curveErrors, scopedToken)
     }
 
     public func loadCurves(for spectra: [SpectroscopyFile]) async {
         guard !Task.isCancelled else { return }
         var seenKeys: Set<String> = []
-        var targets: [SpectroscopyFile] = []
+        var targets: [BatchTarget] = []
         targets.reserveCapacity(spectra.count)
 
         for file in spectra {
             guard !file.curve.isDataLoaded else { continue }
-            let key = Self.cacheKey(for: file)
+            let (standardizedPath, key) = resolvedIdentity(for: file)
             guard seenKeys.insert(key).inserted else { continue }
             if curveCache.value(forKey: key) != nil {
                 continue
             }
-            targets.append(file)
+            targets.append(
+                BatchTarget(
+                    index: targets.count,
+                    file: file,
+                    standardizedPath: standardizedPath,
+                    cacheKey: key
+                )
+            )
         }
         guard !targets.isEmpty else { return }
 
         if targets.count == 1, let single = targets.first {
-            _ = await loadCurve(for: single)
+            _ = await loadCurve(
+                for: single.file,
+                standardizedPath: single.standardizedPath,
+                cacheKey: single.cacheKey
+            )
             return
         }
 
-        await withTaskGroup(of: Void.self) { group in
-            for file in targets {
-                group.addTask {
-                    _ = await self.loadCurve(for: file)
+        let batchSize = 64
+        var startIndex = 0
+        while startIndex < targets.count {
+            guard !Task.isCancelled else { return }
+            let endIndex = min(startIndex + batchSize, targets.count)
+            await loadBatch(Array(targets[startIndex..<endIndex]))
+            startIndex = endIndex
+        }
+    }
+
+    private func loadBatch(_ initialTargets: [BatchTarget]) async {
+        var remaining = initialTargets
+        for attempt in 0..<2 {
+            guard !Task.isCancelled, !remaining.isEmpty else { return }
+            var waiters: [BatchWaiter] = []
+            waiters.reserveCapacity(remaining.count)
+
+            for target in remaining {
+                if curveCache.value(forKey: target.cacheKey) != nil {
+                    continue
+                }
+                let startGlobalGen = globalInvalidationGeneration
+                let startPathGen = pathInvalidationGenerations[target.standardizedPath] ?? 0
+                let waiterID = UUID()
+                let entry = acquireCurveTask(
+                    for: target.file,
+                    standardizedPath: target.standardizedPath,
+                    cacheKey: target.cacheKey,
+                    waiterID: waiterID
+                )
+                waiters.append(
+                    BatchWaiter(
+                        target: target,
+                        token: entry.token,
+                        waiterID: waiterID,
+                        task: entry.task,
+                        startGlobalGeneration: startGlobalGen,
+                        startPathGeneration: startPathGen
+                    )
+                )
+            }
+            guard !waiters.isEmpty else { return }
+
+            let outcomes = await Self.awaitBatchOutcomes(
+                waiters: waiters,
+                onCancelWaiter: { [weak self] waiterID, key, standardizedPath, token in
+                    await MainActor.run {
+                        self?.cancelCurveWaiter(
+                            waiterID,
+                            forKey: key,
+                            standardizedPath: standardizedPath,
+                            token: token
+                        )
+                    }
+                }
+            )
+
+            for waiter in waiters {
+                removeWaiter(waiter.waiterID, forKey: waiter.target.cacheKey, token: waiter.token)
+            }
+
+            if Task.isCancelled {
+                for waiter in waiters {
+                    pruneUnreferencedKeyIfNeeded(
+                        waiter.target.cacheKey,
+                        standardizedPath: waiter.target.standardizedPath
+                    )
+                }
+                return
+            }
+
+            var waiterByTargetIndex: [Int: BatchWaiter] = Dictionary(minimumCapacity: waiters.count)
+            for waiter in waiters {
+                waiterByTargetIndex[waiter.target.index] = waiter
+            }
+
+            var dirtySignals: [CurveResolutionSignal] = []
+            dirtySignals.reserveCapacity(outcomes.count)
+            var seenDirtySignalKeys: Set<String> = []
+            var retryTargets: [BatchTarget] = []
+
+            for (targetIndex, outcome) in outcomes {
+                guard let waiter = waiterByTargetIndex[targetIndex] else { continue }
+                let key = waiter.target.cacheKey
+                let path = waiter.target.standardizedPath
+                let wasInvalidatedDuringWait =
+                    waiter.startGlobalGeneration != globalInvalidationGeneration
+                    || waiter.startPathGeneration != (pathInvalidationGenerations[path] ?? 0)
+                    || waiter.task.isCancelled
+
+                switch outcome {
+                case .loaded(let curve) where !wasInvalidatedDuringWait:
+                    if !curveCache.contains(key) {
+                        insertCachedCurveWithoutNotifying(
+                            curve,
+                            forKey: key,
+                            standardizedPath: path
+                        )
+                    } else {
+                        errorsByCacheKey.removeValue(forKey: key)
+                    }
+                    if seenDirtySignalKeys.insert(key).inserted {
+                        dirtySignals.append(signal(forCacheKey: key))
+                    }
+                case .loaded, .cancelled:
+                    pruneUnreferencedKeyIfNeeded(key, standardizedPath: path)
+                    if attempt == 0 {
+                        retryTargets.append(waiter.target)
+                    }
+                case .failed(let message):
+                    if wasInvalidatedDuringWait {
+                        pruneUnreferencedKeyIfNeeded(key, standardizedPath: path)
+                        if attempt == 0 {
+                            retryTargets.append(waiter.target)
+                        }
+                    } else {
+                        pathByCacheKey[key] = path
+                        keysByStandardizedPath[path, default: []].insert(key)
+                        errorsByCacheKey[key] = message
+                        if seenDirtySignalKeys.insert(key).inserted {
+                            dirtySignals.append(signal(forCacheKey: key))
+                        }
+                    }
                 }
             }
+
+            for sig in dirtySignals {
+                sig.dataVersion &+= 1
+                sig.uiRevision &+= 1
+            }
+
+            remaining = retryTargets
+        }
+    }
+
+    private nonisolated static func awaitBatchOutcomes(
+        waiters: [BatchWaiter],
+        onCancelWaiter: @escaping @Sendable (UUID, String, String, UUID) async -> Void
+    ) async -> [(Int, CurveTaskOutcome)] {
+        await withTaskGroup(of: (Int, CurveTaskOutcome).self) { group in
+            for waiter in waiters {
+                group.addTask {
+                    let outcome = await withTaskCancellationHandler {
+                        await waiter.task.value
+                    } onCancel: {
+                        Task {
+                            await onCancelWaiter(
+                                waiter.waiterID,
+                                waiter.target.cacheKey,
+                                waiter.target.standardizedPath,
+                                waiter.token
+                            )
+                        }
+                    }
+                    return (waiter.target.index, outcome)
+                }
+            }
+
+            var outcomes: [(Int, CurveTaskOutcome)] = []
+            outcomes.reserveCapacity(waiters.count)
+            for await item in group {
+                outcomes.append(item)
+            }
+            return outcomes
         }
     }
 
@@ -195,9 +472,16 @@ public final class SpectroscopyCurvePipeline {
         pathByCacheKey.removeAll()
         errorsByCacheKey.removeAll()
         pathInvalidationGenerations.removeAll()
+        fileIdentityCache.removeAll()
+        resolvedGroupCache.removeAll()
+        for sig in signalsByCacheKey.values {
+            sig.dataVersion &+= 1
+            sig.uiRevision &+= 1
+        }
+        signalsByCacheKey.removeAll()
         globalInvalidationGeneration &+= 1
         invalidationGeneration &+= 1
-        resolutionRevision &+= 1
+        globalResetRevision &+= 1
         cancelAll()
     }
 
@@ -209,7 +493,6 @@ public final class SpectroscopyCurvePipeline {
         let uniquePaths = Set(standardizedPaths)
         guard !uniquePaths.isEmpty else { return }
         invalidationGeneration &+= 1
-        resolutionRevision &+= 1
 
         for path in uniquePaths {
             pathInvalidationGenerations[path, default: 0] &+= 1
@@ -222,6 +505,10 @@ public final class SpectroscopyCurvePipeline {
                 errorsByCacheKey.removeValue(forKey: key)
                 if let entry = curveTasks.removeValue(forKey: key) {
                     entry.task.cancel()
+                }
+                if let sig = signalsByCacheKey[key] {
+                    sig.dataVersion &+= 1
+                    sig.uiRevision &+= 1
                 }
             }
         }
@@ -249,15 +536,14 @@ public final class SpectroscopyCurvePipeline {
     }
 
     @discardableResult
-    private func loadCurve(for file: SpectroscopyFile) async -> SpectroscopyCurve? {
+    private func loadCurve(
+        for file: SpectroscopyFile,
+        standardizedPath: String,
+        cacheKey key: String
+    ) async -> SpectroscopyCurve? {
         guard !Task.isCancelled else { return nil }
         guard !file.curve.isDataLoaded else { return file.curve }
 
-        let standardizedPath = file.path.standardizedFileURL.path
-        let key = Self.cacheKey(
-            forStandardizedPath: standardizedPath,
-            modifiedTime: file.modifiedTime
-        )
         if let cached = curveCache.value(forKey: key) {
             return cached
         }
@@ -276,23 +562,26 @@ public final class SpectroscopyCurvePipeline {
                 for: file,
                 standardizedPath: standardizedPath,
                 cacheKey: key,
-                waiterID: waiterID,
-                startGlobalGeneration: startGlobalGeneration,
-                startPathGeneration: startPathGeneration
+                waiterID: waiterID
             )
 
-            let outcome = await withTaskCancellationHandler {
-                await entry.task.value
-            } onCancel: {
-                Task { @MainActor [weak self] in
-                    self?.cancelCurveWaiter(
-                        waiterID,
-                        forKey: key,
-                        standardizedPath: standardizedPath,
-                        token: entry.token
-                    )
+            let outcome = await Self.awaitSingleOutcome(
+                task: entry.task,
+                waiterID: waiterID,
+                key: key,
+                standardizedPath: standardizedPath,
+                token: entry.token,
+                onCancelWaiter: { [weak self] wID, k, p, tok in
+                    await MainActor.run {
+                        self?.cancelCurveWaiter(
+                            wID,
+                            forKey: k,
+                            standardizedPath: p,
+                            token: tok
+                        )
+                    }
                 }
-            }
+            )
 
             removeWaiter(waiterID, forKey: key, token: entry.token)
             guard !Task.isCancelled else {
@@ -307,31 +596,66 @@ public final class SpectroscopyCurvePipeline {
 
             switch outcome {
             case .loaded(let curve) where !wasInvalidatedDuringWait:
-                return curveCache.value(forKey: key) ?? curve
+                if let existing = curveCache.value(forKey: key) {
+                    return existing
+                }
+                insertCachedCurveWithoutNotifying(
+                    curve,
+                    forKey: key,
+                    standardizedPath: standardizedPath
+                )
+                let sig = signal(forCacheKey: key)
+                sig.dataVersion &+= 1
+                sig.uiRevision &+= 1
+                return curve
             case .loaded, .cancelled:
                 pruneUnreferencedKeyIfNeeded(key, standardizedPath: standardizedPath)
                 if attempt == 0 {
                     continue
                 }
                 return nil
-            case .failed:
-                pruneUnreferencedKeyIfNeeded(key, standardizedPath: standardizedPath)
-                if wasInvalidatedDuringWait && attempt == 0 {
-                    continue
+            case .failed(let message):
+                if wasInvalidatedDuringWait {
+                    pruneUnreferencedKeyIfNeeded(key, standardizedPath: standardizedPath)
+                    if attempt == 0 {
+                        continue
+                    }
+                    return nil
                 }
+                pathByCacheKey[key] = standardizedPath
+                keysByStandardizedPath[standardizedPath, default: []].insert(key)
+                errorsByCacheKey[key] = message
+                let sig = signal(forCacheKey: key)
+                sig.dataVersion &+= 1
+                sig.uiRevision &+= 1
                 return nil
             }
         }
         return nil
     }
 
+    private nonisolated static func awaitSingleOutcome(
+        task: Task<CurveTaskOutcome, Never>,
+        waiterID: UUID,
+        key: String,
+        standardizedPath: String,
+        token: UUID,
+        onCancelWaiter: @escaping @Sendable (UUID, String, String, UUID) async -> Void
+    ) async -> CurveTaskOutcome {
+        await withTaskCancellationHandler {
+            await task.value
+        } onCancel: {
+            Task {
+                await onCancelWaiter(waiterID, key, standardizedPath, token)
+            }
+        }
+    }
+
     private func acquireCurveTask(
         for file: SpectroscopyFile,
         standardizedPath: String,
         cacheKey: String,
-        waiterID: UUID,
-        startGlobalGeneration: UInt64,
-        startPathGeneration: UInt64
+        waiterID: UUID
     ) -> CurveTaskEntry {
         if var existing = curveTasks[cacheKey] {
             existing.waiterIDs.insert(waiterID)
@@ -340,15 +664,14 @@ public final class SpectroscopyCurvePipeline {
         }
 
         let token = UUID()
-        let task = Task { @MainActor [weak self] () -> CurveTaskOutcome in
-            guard let self else { return .cancelled }
+        let limiter = curveLimiter
+        let loader = curveLoader
+        let task = Task.detached(priority: .userInitiated) { () -> CurveTaskOutcome in
             if Task.isCancelled { return .cancelled }
-            return await self.generateCurve(
+            return await Self.executeCurveLoad(
                 for: file,
-                standardizedPath: standardizedPath,
-                cacheKey: cacheKey,
-                startGlobalGeneration: startGlobalGeneration,
-                startPathGeneration: startPathGeneration
+                limiter: limiter,
+                loader: loader
             )
         }
         let created = CurveTaskEntry(
@@ -360,6 +683,33 @@ public final class SpectroscopyCurvePipeline {
         pathByCacheKey[cacheKey] = standardizedPath
         keysByStandardizedPath[standardizedPath, default: []].insert(cacheKey)
         return created
+    }
+
+    private nonisolated static func executeCurveLoad(
+        for file: SpectroscopyFile,
+        limiter: AsyncLimiter,
+        loader: @escaping CurveLoader
+    ) async -> CurveTaskOutcome {
+        guard await limiter.acquire() else {
+            return .cancelled
+        }
+
+        let outcome: CurveTaskOutcome
+        if Task.isCancelled {
+            outcome = .cancelled
+        } else {
+            do {
+                let loadedCurve = try await loader(file)
+                outcome = Task.isCancelled ? .cancelled : .loaded(loadedCurve)
+            } catch is CancellationError {
+                outcome = .cancelled
+            } catch {
+                let message = (error as? LocalizedError)?.errorDescription ?? error.localizedDescription
+                outcome = .failed(message)
+            }
+        }
+        await limiter.release()
+        return outcome
     }
 
     private func removeWaiter(
@@ -418,61 +768,7 @@ public final class SpectroscopyCurvePipeline {
         }
     }
 
-    private func generateCurve(
-        for file: SpectroscopyFile,
-        standardizedPath: String,
-        cacheKey: String,
-        startGlobalGeneration: UInt64,
-        startPathGeneration: UInt64
-    ) async -> CurveTaskOutcome {
-        guard await curveLimiter.acquire() else {
-            return .cancelled
-        }
-        defer {
-            Task {
-                await curveLimiter.release()
-            }
-        }
-
-        if Task.isCancelled { return .cancelled }
-
-        let outcome: CurveTaskOutcome
-        do {
-            let loadedCurve = try await curveLoader(file)
-            outcome = .loaded(loadedCurve)
-        } catch is CancellationError {
-            outcome = .cancelled
-        } catch {
-            let message = (error as? LocalizedError)?.errorDescription ?? error.localizedDescription
-            outcome = .failed(message)
-        }
-
-        if Task.isCancelled { return .cancelled }
-        guard startGlobalGeneration == globalInvalidationGeneration,
-              startPathGeneration == (pathInvalidationGenerations[standardizedPath] ?? 0) else {
-            return .cancelled
-        }
-
-        switch outcome {
-        case .loaded(let loadedCurve):
-            insertCachedCurve(
-                loadedCurve,
-                forKey: cacheKey,
-                standardizedPath: standardizedPath
-            )
-            return .loaded(loadedCurve)
-        case .failed(let message):
-            pathByCacheKey[cacheKey] = standardizedPath
-            keysByStandardizedPath[standardizedPath, default: []].insert(cacheKey)
-            errorsByCacheKey[cacheKey] = message
-            resolutionRevision &+= 1
-            return .failed(message)
-        case .cancelled:
-            return .cancelled
-        }
-    }
-
-    private func insertCachedCurve(
+    private func insertCachedCurveWithoutNotifying(
         _ curve: SpectroscopyCurve,
         forKey key: String,
         standardizedPath: String
@@ -495,11 +791,11 @@ public final class SpectroscopyCurvePipeline {
         pathByCacheKey[key] = standardizedPath
         keysByStandardizedPath[standardizedPath, default: []].insert(key)
         errorsByCacheKey.removeValue(forKey: key)
-        resolutionRevision &+= 1
     }
 
     private func evictCachedKey(_ key: String) {
         curveCache.removeValue(forKey: key)
+        signalsByCacheKey[key]?.dataVersion &+= 1
         if let path = pathByCacheKey[key] {
             pruneUnreferencedKeyIfNeeded(key, standardizedPath: path)
         } else {
