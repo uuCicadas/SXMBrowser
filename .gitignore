@@ -5,6 +5,26 @@ Thumbs.db
 # Local experimental datasets (excluded from GitHub)
 examples/
 
+# Swift build artifacts
+.build/
+.build-cache/
+.build-*/
+.build-cache-*/
+.swiftpm/
+DerivedData/
+
+# Generated app packages and release archives
+dist/
+*.app/
+*.zip
+
+# Local backups
+backups/
+
+# Python bytecode
+__pycache__/
+*.pyc
+
 # Local shell / tool caches
 .local/
 Library/

@@ -139,9 +139,8 @@ private func writeM3bValidDAT(
 }
 
 private func repoRootFromTestFile(_ filePath: String = #filePath) -> URL {
-    // .../sxm-browser-macos/native/SXMBrowserNative/Tests/SXMBrowserNativeUITests/WaveM3bSystemIntegrationTests.swift
+    // .../native/SXMBrowserNative/Tests/SXMBrowserNativeUITests/WaveM3bSystemIntegrationTests.swift
     URL(fileURLWithPath: filePath)
-        .deletingLastPathComponent()
         .deletingLastPathComponent()
         .deletingLastPathComponent()
         .deletingLastPathComponent()
@@ -647,7 +646,7 @@ func undoLastDeletionActionDispatchesToCallbackOrWindowUndoManager() {
 func infoPlistDeclarationsAppModelLOCCapAndShortcutContractsHold() throws {
     let root = repoRootFromTestFile()
     let plistURL = root.appendingPathComponent(
-        "sxm-browser-macos/native/SXMBrowserNative/Bundle/Info.plist"
+        "native/SXMBrowserNative/Bundle/Info.plist"
     )
     let plistData = try Data(contentsOf: plistURL)
     let rawPlist = try PropertyListSerialization.propertyList(
@@ -682,7 +681,7 @@ func infoPlistDeclarationsAppModelLOCCapAndShortcutContractsHold() throws {
 
     // Check total AppModel*.swift LOC strictly < 600.
     let controllersDir = root.appendingPathComponent(
-        "sxm-browser-macos/native/SXMBrowserNative/Sources/SXMBrowserNativeUI/Controllers",
+        "native/SXMBrowserNative/Sources/SXMBrowserNativeUI/Controllers",
         isDirectory: true
     )
     let controllerFiles = try FileManager.default.contentsOfDirectory(
@@ -702,7 +701,7 @@ func infoPlistDeclarationsAppModelLOCCapAndShortcutContractsHold() throws {
     // Verify shortcut cleanup & required commands in SXMBrowserNativeApp.swift & SidebarView.swift.
     let appSource = try String(
         contentsOf: root.appendingPathComponent(
-            "sxm-browser-macos/native/SXMBrowserNative/Sources/SXMBrowserNative/SXMBrowserNativeApp.swift"
+            "native/SXMBrowserNative/Sources/SXMBrowserNative/SXMBrowserNativeApp.swift"
         ),
         encoding: .utf8
     )
@@ -714,7 +713,7 @@ func infoPlistDeclarationsAppModelLOCCapAndShortcutContractsHold() throws {
 
     let sidebarSource = try String(
         contentsOf: root.appendingPathComponent(
-            "sxm-browser-macos/native/SXMBrowserNative/Sources/SXMBrowserNativeUI/Views/Sidebar/SidebarView.swift"
+            "native/SXMBrowserNative/Sources/SXMBrowserNativeUI/Views/Sidebar/SidebarView.swift"
         ),
         encoding: .utf8
     )

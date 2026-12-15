@@ -35,7 +35,7 @@ SXM Browser（macOS）的底层解析防线与异步状态防抖（`RenderReques
 
 ## 1. 审查范围与方法
 
-- **源码范围**：[`sxm-browser-macos/native/SXMBrowserNative`](../../native/SXMBrowserNative) 下全部 4 个核心模块（`SXMBrowserCore`、`SXMBrowserAppCore`、`SXMBrowserNativeUI`、`SXMBrowserNative`），约 20,000 行有效应用源码，以及 57 个测试文件（322 项测试）。
+- **源码范围**：[`native/SXMBrowserNative`](../../native/SXMBrowserNative) 下全部 4 个核心模块（`SXMBrowserCore`、`SXMBrowserAppCore`、`SXMBrowserNativeUI`、`SXMBrowserNative`），约 20,000 行有效应用源码，以及 57 个测试文件（322 项测试）。
 - **审查方法**：采用「核心引擎（Core + AppCore）」「应用状态与控制流」「UI 布局与视觉规范」三路并行源码审计，并对关键路径（`SXMRender.swift`、`SpectroscopyParser.swift`、`LegacyTagMigration.swift`、`AppModel+SpectroscopyAndViewer.swift`、`GridBrowserView.swift`、`SingleImageView.swift`、`InspectorView.swift`、`AppTheme.swift`）逐行复核。
 - **环境基线**：检查环境为 macOS 27.2.1（arm64）、Swift 6.4.2；工程声明最低运行目标为 macOS 14.0（`Package.swift`）。
 - **视觉还原限制说明**：在无桌面交互权限的运行环境下，`screencapture` 无法捕获真实应用窗口图像（`could not create image from display`）。因此，`preview.html`（已归档至 Git tag `v3.1.0`）及后文截图中的「现状」界面，**是基于当前 SwiftUI / AppKit 源码尺寸、边距、字号与 `AppTheme.swift` 色值 1:1 精确复原的渲染结果，而非实机窗口截图**；页面上的 9 张 `.sxm`（含 2 张 512² STM 与 7 张 112² nc-AFM，含真实 NaN 停扫像素）与 18 条 `.dat` 均来自 `examples/` 目录真实二进制数据解码。

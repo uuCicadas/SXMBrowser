@@ -17,7 +17,9 @@ usage() {
 }
 
 if [[ $# -eq 0 ]]; then
-    if [[ -d "${ROOT:h}/examples/example-graph" ]]; then
+    if [[ -d "$ROOT/examples/example-graph" ]]; then
+        SAMPLE_DIR="$ROOT/examples/example-graph"
+    elif [[ -d "${ROOT:h}/examples/example-graph" ]]; then
         SAMPLE_DIR="${ROOT:h}/examples/example-graph"
     else
         SAMPLE_DIR="${ROOT:h}/example-graph"
