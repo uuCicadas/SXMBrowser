@@ -10,7 +10,7 @@
 2. 你现在的蓝紫不是"太艳"那么简单：它同时是**单色相**、**中段色度最高**（OKLCh C≈0.145，正好落在数据最密集的区间）、**色相从约 302° 漂到 281°**。三者叠加，大面积台面被涂成一层紫雾，读图时颜色变化会和亮度变化抢注意力。
 3. 建议按改动幅度分三档：**E 紫墨**（保留紫相，只修明度与色相，可直接替换 `blueViolet` 的 stops）、**H 暮紫**（暗部近中性、紫色只在高值出现，最接近文献用法）、**I 冰川蓝**（换成文献验证过的冷蓝单色相）。三套 LUT 都已生成并验证，见 `palettes/`。
 
-![十篇文献扫图配色样本](figures/atlas-10-papers.png)
+> *注：配图 `figures/atlas-10-papers.png` 已在仓库瘦身时从工作区移除，完整历史存档见 Git tag `v3.1.0`。*
 
 ---
 
@@ -54,7 +54,7 @@
 
 ## 4. 现配色的诊断
 
-![配色随数值的走向](figures/palette-profiles.png)
+> *注：配图 `figures/palette-profiles.png` 已在仓库瘦身时从工作区移除，完整历史存档见 Git tag `v3.1.0`。*
 
 对 `blueViolet` 的 257 个 stops 做 OKLab/OKLCh 分析：
 
@@ -78,7 +78,7 @@
 
 ## 5. 三套可选方案
 
-![三套方案在真实数据上的对照](figures/purple-options.png)
+> *注：配图 `figures/purple-options.png` 已在仓库瘦身时从工作区移除，完整历史存档见 Git tag `v3.1.0`。*
 
 | | E · 紫墨（建议默认） | H · 暮紫（判读模式） | I · 冰川蓝（论文风格） |
 |---|---|---|---|
@@ -111,10 +111,7 @@
 ```
 design/palette-survey-2026/
 ├── report.md
-├── figures/
-│   ├── atlas-10-papers.png      # 十篇原图缩略
-│   ├── palette-profiles.png     # L* / C / h 曲线
-│   └── purple-options.png       # 真实数据上的四栏对照
+├── figures/                     #（已在仓库瘦身中清理，历史存档见 Git tag v3.1.0）
 └── palettes/
     ├── E-ink-violet-blueViolet.json   # 可直接替换的 257-stop LUT
     ├── H-dusk-violet.json

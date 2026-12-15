@@ -1,6 +1,6 @@
 # SXM Browser（macOS 版 `v2.6.1` Build 98）严格审查与可执行优化方案
 
-> **审查目标**：严格对照项目在 [`ROADMAP.md`](../../ROADMAP.md#L12-L29) 中确立的定位——**「Nanonis `.sxm` / `.dat` 原生高速只读数据监看与分拣工具（Photo Mechanic 角色）」**，对 macOS 原生版代码实现、架构维护性、渲染/IO 性能、控制流畅度、界面布局、配色审美及无障碍进行全面审计，并给出分阶段可落地的重构方案与交互式视觉预览（[`preview.html`](./preview.html)）。
+> **审查目标**：严格对照项目在 [`ROADMAP.md`](../../ROADMAP.md#L12-L29) 中确立的定位——**「Nanonis `.sxm` / `.dat` 原生高速只读数据监看与分拣工具（Photo Mechanic 角色）」**，对 macOS 原生版代码实现、架构维护性、渲染/IO 性能、控制流畅度、界面布局、配色审美及无障碍进行全面审计，并给出分阶段可落地的重构方案与交互式视觉预览（`preview.html`，已在仓库瘦身时归档至 Git tag `v3.1.0`）。
 >
 > **边界声明**：本报告严格遵守产品 Non-Goals——**不建议**引入论文排版级出图（烧录色条/比例尺/矢量 PDF）、重度图像修图（去划痕、任意多项式拟合、FFT 滤波）或任意方向截线（Line Profile）测量，避免拖慢启动与切图速度。
 
@@ -38,7 +38,7 @@ SXM Browser（macOS）的底层解析防线与异步状态防抖（`RenderReques
 - **源码范围**：[`sxm-browser-macos/native/SXMBrowserNative`](../../native/SXMBrowserNative) 下全部 4 个核心模块（`SXMBrowserCore`、`SXMBrowserAppCore`、`SXMBrowserNativeUI`、`SXMBrowserNative`），约 20,000 行有效应用源码，以及 57 个测试文件（322 项测试）。
 - **审查方法**：采用「核心引擎（Core + AppCore）」「应用状态与控制流」「UI 布局与视觉规范」三路并行源码审计，并对关键路径（`SXMRender.swift`、`SpectroscopyParser.swift`、`LegacyTagMigration.swift`、`AppModel+SpectroscopyAndViewer.swift`、`GridBrowserView.swift`、`SingleImageView.swift`、`InspectorView.swift`、`AppTheme.swift`）逐行复核。
 - **环境基线**：检查环境为 macOS 27.2.1（arm64）、Swift 6.4.2；工程声明最低运行目标为 macOS 14.0（`Package.swift`）。
-- **视觉还原限制说明**：在无桌面交互权限的运行环境下，`screencapture` 无法捕获真实应用窗口图像（`could not create image from display`）。因此，[`preview.html`](./preview.html) 及后文截图中的「现状」界面，**是基于当前 SwiftUI / AppKit 源码尺寸、边距、字号与 `AppTheme.swift` 色值 1:1 精确复原的渲染结果，而非实机窗口截图**；页面上的 9 张 `.sxm`（含 2 张 512² STM 与 7 张 112² nc-AFM，含真实 NaN 停扫像素）与 18 条 `.dat` 均来自 `examples/` 目录真实二进制数据解码。
+- **视觉还原限制说明**：在无桌面交互权限的运行环境下，`screencapture` 无法捕获真实应用窗口图像（`could not create image from display`）。因此，`preview.html`（已归档至 Git tag `v3.1.0`）及后文截图中的「现状」界面，**是基于当前 SwiftUI / AppKit 源码尺寸、边距、字号与 `AppTheme.swift` 色值 1:1 精确复原的渲染结果，而非实机窗口截图**；页面上的 9 张 `.sxm`（含 2 张 512² STM 与 7 张 112² nc-AFM，含真实 NaN 停扫像素）与 18 条 `.dat` 均来自 `examples/` 目录真实二进制数据解码。
 
 ---
 
@@ -356,7 +356,7 @@ SXM Browser（macOS）的底层解析防线与异步状态防抖（`RenderReques
 
 ## 4. 设计系统提案（Design System Tokens）
 
-为彻底消除 13 个零散字号、11 种圆角、20 种内边距、46 处孤立透明度与 WCAG 对比度不达标问题，建议将全部视觉变量收敛至以下规范。**下方色值已在交互预览 [`preview.html`](./preview.html) 中完成 WCAG 2.1 实时校验，所有文本 ≥ 4.5:1、所有非文本 ≥ 3.0:1。**
+为彻底消除 13 个零散字号、11 种圆角、20 种内边距、46 处孤立透明度与 WCAG 对比度不达标问题，建议将全部视觉变量收敛至以下规范。**下方色值已在交互预览 `preview.html`（已归档至 Git tag `v3.1.0`）中完成 WCAG 2.1 实时校验，所有文本 ≥ 4.5:1、所有非文本 ≥ 3.0:1。**
 
 ### 4.1 动态语义色彩令牌（支持 Light / Dark / Increase Contrast）
 
@@ -481,7 +481,7 @@ SXM Browser（macOS）的底层解析防线与异步状态防抖（`RenderReques
 | **512² 首帧渲染中位数** | `20.741 ms` | `≤ 12.0 ms` | `SXMBrowserBenchmark --files 500 --width 512` |
 | **千级目录打开与搜索** | 主线程串行解析与 $O(N \cdot S)$ 过滤 | 主线程无 `> 100 ms` 卡顿 | 1,000 SXM + 3,000 DAT · Instruments Hangs |
 | **64 MP 极限文件峰值内存** | `> 1.0 GB`（多份数组复制） | `< 600 MB` | Xcode Memory Gauge / `footprint` |
-| **WCAG 2.1 对比度** | 状态徽标 `1.6–1.9:1`，亮曲线 `2.2:1` | 文本 `≥ 4.5:1`，图形/曲线 `≥ 3.0:1` | 自动化对照表 + [`preview.html`](./preview.html) 校验 |
+| **WCAG 2.1 对比度** | 状态徽标 `1.6–1.9:1`，亮曲线 `2.2:1` | 文本 `≥ 4.5:1`，图形/曲线 `≥ 3.0:1` | 自动化对照表 + `preview.html` 校验 |
 | **鼠标单击防跳动** | 强行 `scrollTo(.center)` | 滚动位移严格为 `0 pt` | UI 测试断言单击前后 `scrollOffset` 不变 |
 
 ---
@@ -529,27 +529,6 @@ SXM Browser（macOS）的底层解析防线与异步状态防抖（`RenderReques
 | `surface` / `control` / `toolbar` / `histogramFill` / `histogramStroke` / `histogramHandle` / `focusRing` | **删除** | 7 个从未引用的死令牌直接清理 |
 | 视图内 46 处散落 `.opacity()` | 收敛入主题表 | 全部迁入 `AppTheme` 动态语义色 |
 
-### 9.3 视觉与交互对比预览截图
+### 9.3 视觉与交互对比预览（已归档）
 
-> 以下截图由本地无头 Chrome 渲染 [`preview.html`](./preview.html) 自动生成；左侧「现状」基于源码像素尺寸与硬编码色板复原，右侧「优化方案」落地了第 4、5 节完整方案，底部面板实时计算 WCAG 2.1 对比度。
-
-**1. 网格视图（浅色外观）对比：现状标注 vs 优化方案**
-
-| 现状复原（浅色 · Grid · 含 9 处问题标注） | 优化方案（浅色 · Grid · 全部对比度 PASS） |
-| --- | --- |
-| ![现状浅色网格](./preview/shots/current-light-grid.png) | ![优化方案浅色网格](./preview/shots/proposed-light-grid.png) |
-
-**2. 单图 + 谱图抽屉视图（深色外观）对比：现状 vs 优化方案**
-
-| 现状复原（深色 · Single · 含问题标注） | 优化方案（深色 · Single · 含色标/缩放胶囊/横向彩色直方图） |
-| --- | --- |
-| ![现状深色单图](./preview/shots/current-dark-single.png) | ![优化方案深色单图](./preview/shots/proposed-dark-single.png) |
-
-### 9.4 如何打开与操作交互式预览 `preview.html`
-
-- **打开方式**：在 Finder 双击打开 [`preview.html`](./preview.html)（或终端执行 `open sxm-browser-macos/design/review-2026-11/preview.html`）。该文件为**完全自包含的单文件 HTML（约 863 KB）**，内置了真实解码的 9 张 Au(111) STM/nc-AFM `.sxm` 数据、18 条 `.dat` 点谱及全部调色板 LUT，不依赖本地服务器或外部网络。
-- **顶部控制栏**：可实时切换 `方案（现状 / 优化方案）`、`外观（浅色 / 深色）`、`视图（Grid / Single）`，在「现状」模式下可开关 `标注问题` 并点击或悬停红色编号圆点查看缺陷说明。
-- **可实操交互**：
-  - 在「优化方案 · Grid」下单击选卡不再触发居中跳动，双击任意卡片或按 `Enter` 进入 Single，方向键可在网格中二维移动；
-  - 在「优化方案 · Single」下支持鼠标滚轮缩放、双击切换 Fit / 100%、拖动横向直方图手柄实时重绘图像（且自动出现 `Custom` 标记）、开关右侧竖向色标与底部 `(x, y, val)` 悬停读数条、以及在点谱图上悬停查看十字线实时坐标读数；
-  - 窗口下方可实时对照两种方案在浅/深色下的设计令牌色块及 WCAG 2.1 实时计算通过情况。
+> **归档说明**：交互式单文件预览 `preview.html`、渲染截图 `preview/shots/*.png` 及预览生成脚本已在 `v3.0.0` / `v3.1.0` 发布后的仓库瘦身中从工作区移除；如需查阅或复现，请检出 Git tag `v3.1.0`。
