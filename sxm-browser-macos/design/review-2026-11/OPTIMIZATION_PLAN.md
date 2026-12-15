@@ -282,7 +282,7 @@ SXM Browser（macOS）的底层解析防线与异步状态防抖（`RenderReques
   - **验收标准**：所有内容区状态共享同一中性舞台色阶，视觉色彩感知中性无偏色。
 
 - **U-16 · [P2] 缺失发散型色带（Δf / dI/dV 有符号通道）且与 Windows 版 Gwyddion 默认色带不一致**
-  - **证据**：[`SXMBrowserCore/Resources/palettes.json`](../../native/SXMBrowserNative/Sources/SXMBrowserCore/Resources/palettes.json) vs [`sxm-browser-windows/src/SXMBrowser.Core/Resources/palettes.json`](../../../sxm-browser-windows/src/SXMBrowser.Core/Resources/palettes.json)
+  - **证据**：[`SXMBrowserCore/Resources/palettes.json`](../../native/SXMBrowserNative/Sources/SXMBrowserCore/Resources/palettes.json) vs `sxm-browser-windows/src/SXMBrowser.Core/Resources/palettes.json`（历史 Windows 版已移除）
   - **影响**：Windows 端已内置 `gwyddion` 经典 STM 色带，macOS 端缺失；另外恒高 nc-AFM 频移（`Δf` 正负排斥/吸引）和微分电导（`dI/dV`）缺少对称发散色带（如 Coolwarm）。
   - **修复方案**：同步引入 `gwyddion` 与对称 `coolwarm` 发散色带（同步更新 `PaletteName`、`palettes.json` 与 `PaletteStoreTests`），保持双平台数据与视觉体验一致。预览界面中「优化方案」模式默认对 AFM/Δf 通道使用 Coolwarm（以 0 为中心对称更易判读吸引/排斥），Basic gray 仍保留为可选项；若用户偏好灰度，可在调色板菜单中切换并选择「应用于所有同类通道」。
   - **验收标准**：macOS 调色板选择器与 Windows 端同步支持 `Gwyddion`，并新增 `Coolwarm` 供 `Δf` 与有符号谱图使用。
